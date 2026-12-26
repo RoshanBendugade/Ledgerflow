@@ -34,9 +34,11 @@ import static org.junit.jupiter.api.Assertions.*;
         properties = {
                 "server.tomcat.threads.max=250",
                 "server.tomcat.max-connections=500",
-                "server.tomcat.accept-count=500"
+                "server.tomcat.accept-count=500",
+                "psp.dispatch.enabled=false"
         }
 )
+
 @Import(TestcontainersConfiguration.class)
 class PaymentIntentIntegrationTest {
 
@@ -203,6 +205,106 @@ class PaymentIntentIntegrationTest {
             executor.awaitTermination(10, TimeUnit.SECONDS);
         }
     }
+
+    @Test
+    void shouldRejectPaymentAmountBelow50Paise() throws Exception {
+        UUID merchantId = UUID.randomUUID();
+        jdbcTemplate.update(
+                "INSERT INTO merchants (id, name, email) VALUES (?, ?, ?)",
+                merchantId,
+                "Tiny Amount Merchant",
+                "tiny-" + merchantId + "@example.com"
+        );
+
+        String requestBody = """
+                {
+                    "merchantId": "%s",
+                    "amountMinor": 49,
+                    "currency": "INR",
+                    "captureMethod": "AUTOMATIC",
+                    "description": "Too small for platform fee"
+                }
+                """.formatted(merchantId);
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", "tiny-amount-049")
+                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+                .build();
+
+        HttpResponse<String> response = httpClient.send(
+                request,
+                HttpResponse.BodyHandlers.ofString()
+        );
+
+        assertEquals(400, response.statusCode());
+        assertTrue(response.body().contains("\"message\":\"Validation failed\""));
+        assertTrue(response.body().contains("\"amountMinor\""));
+
+        Integer count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM payment_intents WHERE merchant_id = ?",
+                Integer.class,
+                merchantId
+        );
+        assertEquals(0, count);
+    }
+
+
+    @Test
+    void shouldReturn409WithCodeWhenConfirmingAlreadyConfirmedPaymentSequentially() throws Exception {
+        UUID paymentId = createMerchantAndPaymentIntent("create-for-seq-confirm-001");
+
+        // 1. First confirm succeeds (202 -> PROCESSING).
+        HttpRequest firstConfirm = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port +
+                        "/v1/payment-intents/" + paymentId + "/confirm"))
+                .header("Idempotency-Key", "seq-confirm-key-1")
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+
+        HttpResponse<String> firstResponse = httpClient.send(
+                firstConfirm,
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(202, firstResponse.statusCode());
+
+        // 2. Second confirm with a NEW key hits InvalidStateTransitionException (not optimistic lock).
+        HttpRequest secondConfirm = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port +
+                        "/v1/payment-intents/" + paymentId + "/confirm"))
+                .header("Idempotency-Key", "seq-confirm-key-2")
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+
+        HttpResponse<String> secondResponse = httpClient.send(
+                secondConfirm,
+                HttpResponse.BodyHandlers.ofString()
+        );
+
+        assertEquals(409, secondResponse.statusCode());
+        assertTrue(secondResponse.body().contains("\"code\":\"invalid_state_transition\""));
+        assertTrue(secondResponse.body().contains("PROCESSING -> PROCESSING"));
+    }
+
+    @Test
+    void shouldReturn400ForMalformedJson() throws Exception {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", "malformed-json-001")
+                .POST(HttpRequest.BodyPublishers.ofString("{not valid json"))
+                .build();
+
+        HttpResponse<String> response = httpClient.send(
+                request,
+                HttpResponse.BodyHandlers.ofString()
+        );
+
+        assertEquals(400, response.statusCode());
+        assertTrue(response.body().contains("Malformed JSON request body"));
+    }
+
 
 
     @Test

@@ -2,6 +2,8 @@ package com.roshan.LedgerFlow.payment;
 
 import com.roshan.LedgerFlow.money.Money;
 import com.roshan.LedgerFlow.payment.dto.CreatePaymentRequest;
+import com.roshan.LedgerFlow.psp.PaymentConfirmedEvent;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -13,13 +15,16 @@ public class PaymentIntentService {
 
     private final PaymentIntentRepository paymentIntentRepository;
     private final JdbcTemplate jdbcTemplate;
+    private final ApplicationEventPublisher eventPublisher;
 
     public PaymentIntentService(
             PaymentIntentRepository paymentIntentRepository,
-            JdbcTemplate jdbcTemplate
+            JdbcTemplate jdbcTemplate,
+            ApplicationEventPublisher eventPublisher
     ) {
         this.paymentIntentRepository = paymentIntentRepository;
         this.jdbcTemplate = jdbcTemplate;
+        this.eventPublisher = eventPublisher;
     }
 
     @Transactional(readOnly = true)
@@ -66,7 +71,15 @@ public class PaymentIntentService {
 
         // Flush immediately so optimistic lock conflicts roll back
         // before IdempotencyService marks the key COMPLETED.
-        return paymentIntentRepository.saveAndFlush(paymentIntent);
+        PaymentIntent saved = paymentIntentRepository.saveAndFlush(paymentIntent);
+
+        // Delivered to PspDispatcher only after the confirm/idempotency transaction commits.
+        eventPublisher.publishEvent(new PaymentConfirmedEvent(
+                saved.getId(),
+                saved.getPaymentMethodToken()
+        ));
+
+        return saved;
     }
 
     @Transactional(readOnly = true)
