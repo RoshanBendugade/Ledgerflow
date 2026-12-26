@@ -88,7 +88,8 @@ public class IdempotencyService {
 
                 return new IdempotencyResult<>(
                         existing.responseStatus(),
-                        savedResponse
+                        savedResponse,
+                        true
                 );
             }
 
@@ -112,7 +113,7 @@ public class IdempotencyService {
                 );
             }
 
-            return new IdempotencyResult<>(successStatus, response);
+            return new IdempotencyResult<>(successStatus, response, false);
 
         } catch (JacksonException exception) {
             throw new IllegalStateException(

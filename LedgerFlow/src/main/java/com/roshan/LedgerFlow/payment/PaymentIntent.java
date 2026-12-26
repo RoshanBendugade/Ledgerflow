@@ -1,19 +1,15 @@
-
 package com.roshan.LedgerFlow.payment;
 
 import com.roshan.LedgerFlow.money.Money;
 import jakarta.persistence.*;
 import org.hibernate.annotations.CreationTimestamp;
-import org.hibernate.annotations.UpdateTimestamp;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.annotations.UpdateTimestamp;
 import org.hibernate.type.SqlTypes;
 
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
-
-import org.hibernate.annotations.JdbcTypeCode;
-import org.hibernate.type.SqlTypes;
 
 @Entity
 @Table(name = "payment_intents")
@@ -36,13 +32,15 @@ public class PaymentIntent {
     @JdbcTypeCode(SqlTypes.CHAR)
     @Column(name = "currency", length = 3, nullable = false, columnDefinition = "CHAR(3)")
     private String currency;
+
     // Store the enum name, e.g. REQUIRES_CONFIRMATION.
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false)
+    @Column(name = "status", nullable = false)
     private PaymentStatus status = PaymentStatus.REQUIRES_CONFIRMATION;
 
+    @Enumerated(EnumType.STRING)
     @Column(name = "capture_method", nullable = false)
-    private String captureMethod = "AUTOMATIC";
+    private CaptureMethod captureMethod = CaptureMethod.AUTOMATIC;
 
     @Column(name = "payment_method_token")
     private String paymentMethodToken;
@@ -82,20 +80,60 @@ public class PaymentIntent {
     protected PaymentIntent() {
     }
 
-    // Constructor used by our application service.
+    // Full constructor including paymentMethodToken and metadata.
     public PaymentIntent(
             UUID merchantId,
             Money amount,
             String currency,
-            String captureMethod,
-            String description
+            CaptureMethod captureMethod,
+            String paymentMethodToken,
+            String description,
+            Map<String, Object> metadata
     ) {
         this.merchantId = merchantId;
         this.amountMinor = amount.paise();
         this.currency = currency;
         this.captureMethod = captureMethod;
+        this.paymentMethodToken = paymentMethodToken;
         this.description = description;
+        this.metadata = metadata != null ? Map.copyOf(metadata) : Map.of();
         this.status = PaymentStatus.REQUIRES_CONFIRMATION;
+    }
+
+    // Convenience constructor kept for existing tests.
+    public PaymentIntent(
+            UUID merchantId,
+            Money amount,
+            String currency,
+            CaptureMethod captureMethod,
+            String description
+    ) {
+        this(merchantId, amount, currency, captureMethod, null, description, Map.of());
+    }
+
+    // Enforce lifecycle transitions through PaymentStateMachine.
+    public void transitionTo(PaymentStatus next) {
+        this.status = new PaymentStateMachine().transition(this.status, next);
+    }
+
+    public void assignPspReference(String pspReference) {
+        if (this.pspReference == null) {
+            this.pspReference = pspReference;
+        }
+    }
+
+    public void markAuthorized() {
+        transitionTo(PaymentStatus.REQUIRES_CAPTURE);
+    }
+
+    public void markSucceeded() {
+        transitionTo(PaymentStatus.SUCCEEDED);
+        this.amountCapturedMinor = this.amountMinor;
+    }
+
+    public void markFailed(String failureCode) {
+        transitionTo(PaymentStatus.FAILED);
+        this.failureCode = failureCode;
     }
 
     // Getters
@@ -120,8 +158,12 @@ public class PaymentIntent {
         return status;
     }
 
-    public String getCaptureMethod() {
+    public CaptureMethod getCaptureMethod() {
         return captureMethod;
+    }
+
+    public String getPaymentMethodToken() {
+        return paymentMethodToken;
     }
 
     public String getDescription() {
@@ -130,6 +172,18 @@ public class PaymentIntent {
 
     public Map<String, Object> getMetadata() {
         return metadata;
+    }
+
+    public String getPspReference() {
+        return pspReference;
+    }
+
+    public String getFailureCode() {
+        return failureCode;
+    }
+
+    public long getAmountCapturedMinor() {
+        return amountCapturedMinor;
     }
 
     public Instant getCreatedAt() {

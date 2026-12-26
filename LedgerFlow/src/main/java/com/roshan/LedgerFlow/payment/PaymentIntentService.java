@@ -39,17 +39,6 @@ public class PaymentIntentService {
     @Transactional
     public PaymentIntent createPaymentIntent(CreatePaymentRequest request) {
 
-        // Verify that the merchant exists before creating the payment intent.
-        Boolean merchantExists = jdbcTemplate.queryForObject(
-                "SELECT EXISTS (SELECT 1 FROM merchants WHERE id = ?)",
-                Boolean.class,
-                request.merchantId()
-        );
-
-        if (!Boolean.TRUE.equals(merchantExists)) {
-            throw new ResourceNotFoundException("Merchant not found");
-        }
-
         // Amount is stored in the smallest currency unit (paise for INR).
         Money amount = Money.ofPaise(request.amountMinor());
 
@@ -58,10 +47,26 @@ public class PaymentIntentService {
                 amount,
                 request.currency(),
                 request.captureMethod(),
-                request.description()
+                request.paymentMethodToken(),
+                request.description(),
+                request.metadata()
         );
 
         return paymentIntentRepository.save(paymentIntent);
+    }
+
+    @Transactional
+    public PaymentIntent confirmPaymentIntent(UUID id) {
+        PaymentIntent paymentIntent = paymentIntentRepository.findById(id)
+                .orElseThrow(() ->
+                        new ResourceNotFoundException("Payment intent not found")
+                );
+
+        paymentIntent.transitionTo(PaymentStatus.PROCESSING);
+
+        // Flush immediately so optimistic lock conflicts roll back
+        // before IdempotencyService marks the key COMPLETED.
+        return paymentIntentRepository.saveAndFlush(paymentIntent);
     }
 
     @Transactional(readOnly = true)

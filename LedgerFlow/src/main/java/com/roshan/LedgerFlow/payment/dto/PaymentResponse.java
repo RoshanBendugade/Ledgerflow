@@ -1,38 +1,27 @@
-
 package com.roshan.LedgerFlow.payment.dto;
 
+import com.roshan.LedgerFlow.payment.CaptureMethod;
 import com.roshan.LedgerFlow.payment.PaymentIntent;
 import com.roshan.LedgerFlow.payment.PaymentStatus;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 
-// Defines the response returned to API clients.
 public record PaymentResponse(
-
         UUID id,
-
         UUID merchantId,
-
         long amountMinor,
-
         String currency,
-
         PaymentStatus status,
-
-        String captureMethod,
-
+        CaptureMethod captureMethod,
+        String paymentMethodToken,
         String description,
-
+        Map<String, Object> metadata,
         Instant createdAt,
-
         Instant updatedAt
-
 ) {
-
-    // Converts a database entity into a safe API response.
     public static PaymentResponse from(PaymentIntent payment) {
-
         return new PaymentResponse(
                 payment.getId(),
                 payment.getMerchantId(),
@@ -40,7 +29,9 @@ public record PaymentResponse(
                 payment.getCurrency(),
                 payment.getStatus(),
                 payment.getCaptureMethod(),
+                payment.getPaymentMethodToken(),
                 payment.getDescription(),
+                payment.getMetadata(),
                 payment.getCreatedAt(),
                 payment.getUpdatedAt()
         );

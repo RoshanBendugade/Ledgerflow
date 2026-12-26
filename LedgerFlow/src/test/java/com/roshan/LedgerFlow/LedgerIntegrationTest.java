@@ -93,9 +93,23 @@ class LedgerIntegrationTest {
 							10000
 					);
 
+
+
 					return null;
 				})
+
+
 		);
+
+		jdbcTemplate.update(
+				"UPDATE accounts SET balance_minor = balance_minor + 10000 WHERE id = ?",
+				debitAccount
+		);
+		jdbcTemplate.update(
+				"UPDATE accounts SET balance_minor = balance_minor + 10000 WHERE id = ?",
+				creditAccount
+		);
+
 
 		Integer count = jdbcTemplate.queryForObject(
 				"SELECT COUNT(*) FROM ledger_entries WHERE transaction_id = ?",
