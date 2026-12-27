@@ -1,0 +1,98 @@
+package com.roshan.ledgerflow.refund;
+
+import com.roshan.ledgerflow.ledger.LedgerService;
+import com.roshan.ledgerflow.payment.InvalidStateTransitionException;
+import com.roshan.ledgerflow.payment.PaymentIntent;
+import com.roshan.ledgerflow.payment.PaymentIntentRepository;
+import com.roshan.ledgerflow.payment.PaymentStatus;
+import com.roshan.ledgerflow.payment.ResourceNotFoundException;
+import com.roshan.ledgerflow.refund.dto.CreateRefundRequest;
+import com.roshan.ledgerflow.refund.dto.RefundResponse;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.UUID;
+
+@Service
+public class RefundService {
+
+    private final PaymentIntentRepository paymentIntentRepository;
+    private final LedgerService ledgerService;
+    private final JdbcTemplate jdbcTemplate;
+
+    public RefundService(
+            PaymentIntentRepository paymentIntentRepository,
+            LedgerService ledgerService,
+            JdbcTemplate jdbcTemplate
+    ) {
+        this.paymentIntentRepository = paymentIntentRepository;
+        this.ledgerService = ledgerService;
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    @Transactional
+    public RefundResponse createRefund(CreateRefundRequest request) {
+        PaymentIntent payment = paymentIntentRepository.findByIdForUpdate(request.paymentIntentId())
+                .orElseThrow(() ->
+                        new ResourceNotFoundException("Payment intent not found")
+                );
+
+
+        if (payment.getStatus() != PaymentStatus.SUCCEEDED) {
+            throw new InvalidStateTransitionException(
+                    "Cannot refund payment in status: " + payment.getStatus()
+            );
+        }
+
+        long remaining = payment.getAmountCapturedMinor() - payment.getAmountRefundedMinor();
+        long refundAmount = request.amountMinor() != null ? request.amountMinor() : remaining;
+
+        if (remaining <= 0 || refundAmount > remaining) {
+            throw new RefundValidationException(
+                    "amount_exceeds_refundable",
+                    "Refund amount exceeds remaining refundable amount (" + remaining + " paise)"
+            );
+        }
+
+        UUID refundId = UUID.randomUUID();
+
+        // Insert refund row first so ledger_transactions.refund_id FK succeeds.
+        RefundResponse inserted = jdbcTemplate.queryForObject(
+                """
+                INSERT INTO refunds (id, payment_intent_id, merchant_id, amount_minor, status, reason)
+                VALUES (?, ?, ?, ?, 'SUCCEEDED', ?)
+                RETURNING id, payment_intent_id, merchant_id, amount_minor, status, reason, created_at, updated_at
+                """,
+                (rs, rowNum) -> new RefundResponse(
+                        rs.getObject("id", UUID.class),
+                        rs.getObject("payment_intent_id", UUID.class),
+                        rs.getObject("merchant_id", UUID.class),
+                        rs.getLong("amount_minor"),
+                        rs.getString("status"),
+                        rs.getString("reason"),
+                        toInstant(rs.getTimestamp("created_at")),
+                        toInstant(rs.getTimestamp("updated_at"))
+                ),
+                refundId,
+                payment.getId(),
+                payment.getMerchantId(),
+                refundAmount,
+                request.reason()
+        );
+
+        // Checks merchant balance under row lock and posts balanced reversing entries.
+        ledgerService.postRefund(payment, refundId, refundAmount);
+
+        payment.addRefundedAmount(refundAmount);
+        paymentIntentRepository.saveAndFlush(payment);
+
+        return inserted;
+    }
+
+    private Instant toInstant(Timestamp timestamp) {
+        return timestamp != null ? timestamp.toInstant() : null;
+    }
+}

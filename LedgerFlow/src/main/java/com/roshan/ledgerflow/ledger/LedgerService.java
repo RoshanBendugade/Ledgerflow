@@ -38,6 +38,90 @@ public class LedgerService {
     }
 
     @Transactional
+    public UUID postRefund(
+            PaymentIntent payment,
+            UUID refundId,
+            long amountMinor
+    ) {
+        String currency = payment.getCurrency();
+        UUID merchantId = payment.getMerchantId();
+
+        UUID merchantAvailableId = findMerchantAccountId(merchantId, currency);
+        UUID pspClearingId = findPlatformAccountId("PSP_CLEARING", currency);
+
+        // Lock both accounts in ascending UUID order to prevent deadlocks.
+        List<UUID> sortedIds = List.of(merchantAvailableId, pspClearingId)
+                .stream()
+                .sorted(Comparator.naturalOrder())
+                .toList();
+
+        List<LockedAccount> lockedAccounts = jdbcTemplate.query(
+                """
+                SELECT id, type, normal_side, balance_minor
+                FROM accounts
+                WHERE id IN (?, ?)
+                ORDER BY id
+                FOR UPDATE
+                """,
+                (rs, rowNum) -> new LockedAccount(
+                        rs.getObject("id", UUID.class),
+                        rs.getString("type"),
+                        rs.getString("normal_side"),
+                        rs.getLong("balance_minor")
+                ),
+                sortedIds.get(0),
+                sortedIds.get(1)
+        );
+
+        Map<UUID, LockedAccount> accountsById = lockedAccounts.stream()
+                .collect(Collectors.toMap(LockedAccount::id, a -> a));
+
+        LockedAccount merchantAccount = accountsById.get(merchantAvailableId);
+        if (merchantAccount.balanceMinor() < amountMinor) {
+            throw new com.roshan.ledgerflow.refund.RefundValidationException(
+                    "insufficient_balance",
+                    "Merchant balance is insufficient for this refund"
+            );
+        }
+
+        UUID transactionId = UUID.randomUUID();
+        String postingKey = "refund:" + refundId;
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO ledger_transactions (id, type, posting_key, payment_intent_id, refund_id, description)
+                VALUES (?, 'REFUND', ?, ?, ?, ?)
+                """,
+                transactionId,
+                postingKey,
+                payment.getId(),
+                refundId,
+                "Refund " + refundId + " for payment intent " + payment.getId()
+        );
+
+        // 1. DEBIT MERCHANT_AVAILABLE (reduces liability balance)
+        postEntryAndUpdateBalance(
+                transactionId,
+                merchantAccount,
+                "DEBIT",
+                amountMinor,
+                currency
+        );
+
+        // 2. CREDIT PSP_CLEARING (reduces clearing asset balance)
+        postEntryAndUpdateBalance(
+                transactionId,
+                accountsById.get(pspClearingId),
+                "CREDIT",
+                amountMinor,
+                currency
+        );
+
+        return transactionId;
+    }
+
+
+    @Transactional
     public UUID postPaymentCaptureWithKey(PaymentIntent payment, String postingKey) {
         long grossMinor = payment.getAmountMinor();
         long feeMinor = (grossMinor * PLATFORM_FEE_BPS) / 10_000L;

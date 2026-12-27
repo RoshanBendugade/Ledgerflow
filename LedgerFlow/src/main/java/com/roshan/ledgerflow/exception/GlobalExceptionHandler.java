@@ -20,6 +20,8 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
+import com.roshan.ledgerflow.refund.RefundValidationException;
+
 
 import java.util.Map;
 import java.util.TreeMap;
@@ -57,6 +59,21 @@ public class GlobalExceptionHandler {
 
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error);
     }
+
+    @ExceptionHandler(RefundValidationException.class)
+    public ResponseEntity<ApiError> handleRefundValidation(
+            RefundValidationException exception
+    ) {
+        ApiError error = new ApiError(
+                HttpStatus.UNPROCESSABLE_CONTENT.value(),
+                HttpStatus.UNPROCESSABLE_CONTENT.getReasonPhrase(),
+                exception.getMessage(),
+                Map.of("code", exception.getCode())
+        );
+
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_CONTENT).body(error);
+    }
+
 
     // 401 Unauthorized
     @ExceptionHandler(InvalidSignatureException.class)

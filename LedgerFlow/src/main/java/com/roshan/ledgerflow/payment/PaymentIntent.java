@@ -116,6 +116,15 @@ public class PaymentIntent {
         this.status = new PaymentStateMachine().transition(this.status, next);
     }
 
+    public long getAmountRefundedMinor() {
+        return amountRefundedMinor;
+    }
+
+    public void addRefundedAmount(long refundAmountMinor) {
+        this.amountRefundedMinor = Math.addExact(this.amountRefundedMinor, refundAmountMinor);
+    }
+
+
     public void assignPspReference(String pspReference) {
         if (this.pspReference == null) {
             this.pspReference = pspReference;
