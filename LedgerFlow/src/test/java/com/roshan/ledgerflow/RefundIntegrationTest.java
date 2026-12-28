@@ -558,6 +558,51 @@ class RefundIntegrationTest {
     }
 
     @Test
+    void shouldGetExistingRefundById() throws Exception {
+        UUID merchantId = createMerchant();
+        PaymentIntent payment = createSucceededPayment(merchantId, 50000);
+
+        HttpResponse<String> created = postRefund("refund-get-001", """
+                {
+                    "paymentIntentId": "%s",
+                    "amountMinor": 15000,
+                    "reason": "get_by_id_test"
+                }
+                """.formatted(payment.getId()));
+        assertEquals(201, created.statusCode(), created.body());
+
+        Matcher matcher = Pattern.compile("\"id\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"")
+                .matcher(created.body());
+        assertTrue(matcher.find(), "Refund ID should be present");
+        String refundId = matcher.group(1);
+
+        HttpRequest getRequest = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/v1/refunds/" + refundId))
+                .GET()
+                .build();
+        HttpResponse<String> response = httpClient.send(getRequest, HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(200, response.statusCode(), response.body());
+        assertTrue(response.body().contains(refundId));
+        assertTrue(response.body().contains("\"amountMinor\":15000"));
+        assertTrue(response.body().contains("\"status\":\"SUCCEEDED\""));
+        assertTrue(response.body().contains("\"reason\":\"get_by_id_test\""));
+    }
+
+    @Test
+    void shouldReturn404ForUnknownRefundId() throws Exception {
+        HttpRequest getRequest = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/v1/refunds/" + UUID.randomUUID()))
+                .GET()
+                .build();
+        HttpResponse<String> response = httpClient.send(getRequest, HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(404, response.statusCode(), response.body());
+        assertTrue(response.body().contains("Refund not found"));
+    }
+
+
+    @Test
     void shouldReplayDuplicateRefundRequestWithSameIdempotencyKey() throws Exception {
         UUID merchantId = createMerchant();
         PaymentIntent payment = createSucceededPayment(merchantId, 50000);

@@ -17,6 +17,11 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import java.util.UUID;
+
+
 @RestController
 @RequestMapping("/v1/refunds")
 public class RefundController {
@@ -64,4 +69,9 @@ public class RefundController {
         }
         return builder.body(result.body());
     }
+    @GetMapping("/{id}")
+    public RefundResponse getRefund(@PathVariable UUID id) {
+        return refundService.getRefund(id);
+    }
+
 }

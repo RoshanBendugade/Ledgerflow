@@ -3,6 +3,7 @@ package com.roshan.ledgerflow.psp;
 import com.roshan.ledgerflow.ledger.LedgerService;
 import com.roshan.ledgerflow.payment.CaptureMethod;
 import com.roshan.ledgerflow.payment.PaymentIntent;
+import com.roshan.ledgerflow.payment.PaymentEventService;
 import com.roshan.ledgerflow.payment.PaymentIntentRepository;
 import com.roshan.ledgerflow.payment.PaymentStatus;
 import com.roshan.ledgerflow.payment.ResourceNotFoundException;
@@ -14,24 +15,30 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.util.Map;
+
 @Service
 public class PspCallbackService {
 
-    private static final Logger log = LoggerFactory.getLogger(PspCallbackService.class);
-
     private final PaymentIntentRepository paymentIntentRepository;
     private final LedgerService ledgerService;
+    private final PaymentEventService paymentEventService;
     private final TransactionTemplate transactionTemplate;
+    private static final Logger log = LoggerFactory.getLogger(PspCallbackService.class);
+
 
     public PspCallbackService(
             PaymentIntentRepository paymentIntentRepository,
             LedgerService ledgerService,
+            PaymentEventService paymentEventService,
             PlatformTransactionManager transactionManager
     ) {
         this.paymentIntentRepository = paymentIntentRepository;
         this.ledgerService = ledgerService;
+        this.paymentEventService = paymentEventService;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
+
 
     public PaymentIntent handleCallback(PspCallbackRequest request) {
         try {
@@ -67,7 +74,11 @@ public class PspCallbackService {
             return payment;
         }
 
+        PaymentStatus previousStatus = payment.getStatus();
         payment.assignPspReference(request.pspReference());
+
+        Map<String, Object> eventData = new java.util.HashMap<>();
+        eventData.put("pspReference", request.pspReference());
 
         switch (request.outcome()) {
             case AUTHORIZED -> {
@@ -75,14 +86,45 @@ public class PspCallbackService {
                     payment.markSucceeded();
                     paymentIntentRepository.saveAndFlush(payment);
                     ledgerService.postPaymentCapture(payment);
+                    paymentEventService.record(
+                            payment.getId(),
+                            "captured",
+                            previousStatus,
+                            payment.getStatus(),
+                            eventData
+                    );
                     return payment;
                 } else {
                     payment.markAuthorized();
+                    paymentIntentRepository.saveAndFlush(payment);
+                    paymentEventService.record(
+                            payment.getId(),
+                            "authorized",
+                            previousStatus,
+                            payment.getStatus(),
+                            eventData
+                    );
+                    return payment;
                 }
             }
-            case DECLINED, TIMEOUT -> payment.markFailed(request.failureCode());
+            case DECLINED, TIMEOUT -> {
+                payment.markFailed(request.failureCode());
+                if (request.failureCode() != null) {
+                    eventData.put("failureCode", request.failureCode());
+                }
+                paymentIntentRepository.saveAndFlush(payment);
+                paymentEventService.record(
+                        payment.getId(),
+                        "failed",
+                        previousStatus,
+                        payment.getStatus(),
+                        eventData
+                );
+                return payment;
+            }
         }
 
         return paymentIntentRepository.saveAndFlush(payment);
     }
+
 }

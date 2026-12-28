@@ -1,0 +1,96 @@
+package com.roshan.ledgerflow.payment;
+
+import com.roshan.ledgerflow.payment.dto.PaymentEventResponse;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.ObjectMapper;
+
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+@Service
+public class PaymentEventService {
+
+    private final JdbcTemplate jdbcTemplate;
+    private final ObjectMapper objectMapper;
+    private final PaymentIntentRepository paymentIntentRepository;
+
+    public PaymentEventService(
+            JdbcTemplate jdbcTemplate,
+            ObjectMapper objectMapper,
+            PaymentIntentRepository paymentIntentRepository
+    ) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.objectMapper = objectMapper;
+        this.paymentIntentRepository = paymentIntentRepository;
+    }
+
+    public void record(
+            UUID paymentIntentId,
+            String type,
+            PaymentStatus fromStatus,
+            PaymentStatus toStatus,
+            Map<String, Object> data
+    ) {
+        String dataJson;
+        try {
+            dataJson = objectMapper.writeValueAsString(data != null ? data : Map.of());
+        } catch (Exception exception) {
+            throw new IllegalStateException("Failed to serialize payment event data", exception);
+        }
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO payment_events (payment_intent_id, type, from_status, to_status, data)
+                VALUES (?, ?, ?, ?, ?::jsonb)
+                """,
+                paymentIntentId,
+                type,
+                fromStatus != null ? fromStatus.name() : null,
+                toStatus != null ? toStatus.name() : null,
+                dataJson
+        );
+    }
+
+    @Transactional(readOnly = true)
+    @SuppressWarnings("unchecked")
+    public List<PaymentEventResponse> getTimeline(UUID paymentIntentId) {
+        if (!paymentIntentRepository.existsById(paymentIntentId)) {
+            throw new ResourceNotFoundException("Payment intent not found");
+        }
+
+        return jdbcTemplate.query(
+                """
+                SELECT id, payment_intent_id, type, from_status, to_status, data::text AS data, created_at
+                  FROM payment_events
+                 WHERE payment_intent_id = ?
+                 ORDER BY id ASC
+                """,
+                (rs, rowNum) -> {
+                    String dataJson = rs.getString("data");
+                    Map<String, Object> data = Map.of();
+                    if (dataJson != null && !dataJson.isBlank()) {
+                        try {
+                            data = objectMapper.readValue(dataJson, Map.class);
+                        } catch (Exception ignored) {
+                            data = Map.of();
+                        }
+                    }
+
+                    return new PaymentEventResponse(
+                            rs.getLong("id"),
+                            rs.getObject("payment_intent_id", UUID.class),
+                            rs.getString("type"),
+                            rs.getString("from_status"),
+                            rs.getString("to_status"),
+                            data,
+                            rs.getObject("created_at", OffsetDateTime.class).toInstant()
+                    );
+                },
+                paymentIntentId
+        );
+    }
+}

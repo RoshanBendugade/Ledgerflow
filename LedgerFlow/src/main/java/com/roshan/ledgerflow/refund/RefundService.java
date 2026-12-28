@@ -11,6 +11,7 @@ import com.roshan.ledgerflow.refund.dto.RefundResponse;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import java.util.List;
 
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -91,6 +92,34 @@ public class RefundService {
 
         return inserted;
     }
+
+    @Transactional(readOnly = true)
+    public RefundResponse getRefund(UUID id) {
+        List<RefundResponse> results = jdbcTemplate.query(
+                """
+                SELECT id, payment_intent_id, merchant_id, amount_minor, status, reason, created_at, updated_at
+                  FROM refunds
+                 WHERE id = ?
+                """,
+                (rs, rowNum) -> new RefundResponse(
+                        rs.getObject("id", UUID.class),
+                        rs.getObject("payment_intent_id", UUID.class),
+                        rs.getObject("merchant_id", UUID.class),
+                        rs.getLong("amount_minor"),
+                        rs.getString("status"),
+                        rs.getString("reason"),
+                        toInstant(rs.getTimestamp("created_at")),
+                        toInstant(rs.getTimestamp("updated_at"))
+                ),
+                id
+        );
+
+        if (results.isEmpty()) {
+            throw new ResourceNotFoundException("Refund not found");
+        }
+        return results.get(0);
+    }
+
 
     private Instant toInstant(Timestamp timestamp) {
         return timestamp != null ? timestamp.toInstant() : null;

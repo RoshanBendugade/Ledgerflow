@@ -1,13 +1,23 @@
 package com.roshan.ledgerflow.payment;
 
+import com.roshan.ledgerflow.common.KeysetCursor;
+import com.roshan.ledgerflow.common.PageResponse;
 import com.roshan.ledgerflow.money.Money;
 import com.roshan.ledgerflow.payment.dto.CreatePaymentRequest;
+import com.roshan.ledgerflow.payment.dto.PaymentResponse;
 import com.roshan.ledgerflow.psp.PaymentConfirmedEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.ObjectMapper;
 
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -16,15 +26,21 @@ public class PaymentIntentService {
     private final PaymentIntentRepository paymentIntentRepository;
     private final JdbcTemplate jdbcTemplate;
     private final ApplicationEventPublisher eventPublisher;
+    private final ObjectMapper objectMapper;
+    private final PaymentEventService paymentEventService;
 
     public PaymentIntentService(
             PaymentIntentRepository paymentIntentRepository,
             JdbcTemplate jdbcTemplate,
-            ApplicationEventPublisher eventPublisher
+            ApplicationEventPublisher eventPublisher,
+            ObjectMapper objectMapper,
+            PaymentEventService paymentEventService
     ) {
         this.paymentIntentRepository = paymentIntentRepository;
         this.jdbcTemplate = jdbcTemplate;
         this.eventPublisher = eventPublisher;
+        this.objectMapper = objectMapper;
+        this.paymentEventService = paymentEventService;
     }
 
     @Transactional(readOnly = true)
@@ -57,7 +73,15 @@ public class PaymentIntentService {
                 request.metadata()
         );
 
-        return paymentIntentRepository.save(paymentIntent);
+        PaymentIntent saved = paymentIntentRepository.saveAndFlush(paymentIntent);
+        paymentEventService.record(
+                saved.getId(),
+                "created",
+                null,
+                saved.getStatus(),
+                Map.of("amountMinor", saved.getAmountMinor(), "currency", saved.getCurrency())
+        );
+        return saved;
     }
 
     @Transactional
@@ -67,11 +91,20 @@ public class PaymentIntentService {
                         new ResourceNotFoundException("Payment intent not found")
                 );
 
+        PaymentStatus previousStatus = paymentIntent.getStatus();
         paymentIntent.transitionTo(PaymentStatus.PROCESSING);
 
         // Flush immediately so optimistic lock conflicts roll back
         // before IdempotencyService marks the key COMPLETED.
         PaymentIntent saved = paymentIntentRepository.saveAndFlush(paymentIntent);
+
+        paymentEventService.record(
+                saved.getId(),
+                "confirmed",
+                previousStatus,
+                saved.getStatus(),
+                Map.of()
+        );
 
         // Delivered to PspDispatcher only after the confirmation/idempotency transaction commits.
         eventPublisher.publishEvent(new PaymentConfirmedEvent(
@@ -80,6 +113,94 @@ public class PaymentIntentService {
         ));
 
         return saved;
+    }
+
+    @Transactional(readOnly = true)
+    @SuppressWarnings("unchecked")
+    public PageResponse<PaymentResponse> listPaymentIntents(
+            UUID merchantId,
+            PaymentStatus status,
+            Instant createdAfter,
+            Instant createdBefore,
+            int limit,
+            String cursorToken
+    ) {
+        KeysetCursor cursor = (cursorToken != null && !cursorToken.isBlank())
+                ? KeysetCursor.decode(cursorToken)
+                : null;
+
+        StringBuilder sql = new StringBuilder("""
+                SELECT id, merchant_id, amount_minor, currency, status, capture_method,
+                       payment_method_token, description, metadata::text AS metadata,
+                       created_at, updated_at
+                  FROM payment_intents
+                 WHERE merchant_id = ?
+                """);
+
+        List<Object> params = new ArrayList<>();
+        params.add(merchantId);
+
+        if (status != null) {
+            sql.append(" AND status = ?\n");
+            params.add(status.name());
+        }
+        if (createdAfter != null) {
+            sql.append(" AND created_at >= ?\n");
+            params.add(OffsetDateTime.ofInstant(createdAfter, ZoneOffset.UTC));
+        }
+        if (createdBefore != null) {
+            sql.append(" AND created_at <= ?\n");
+            params.add(OffsetDateTime.ofInstant(createdBefore, ZoneOffset.UTC));
+        }
+        if (cursor != null) {
+            sql.append(" AND (created_at, id) < (?, ?)\n");
+            params.add(OffsetDateTime.ofInstant(cursor.createdAt(), ZoneOffset.UTC));
+            params.add(cursor.id());
+        }
+
+        sql.append(" ORDER BY created_at DESC, id DESC\n");
+        sql.append(" LIMIT ?");
+        params.add(limit + 1);
+
+        List<PaymentResponse> rows = jdbcTemplate.query(
+                sql.toString(),
+                (rs, rowNum) -> {
+                    String metadataJson = rs.getString("metadata");
+                    Map<String, Object> metadata = Map.of();
+                    if (metadataJson != null && !metadataJson.isBlank()) {
+                        try {
+                            metadata = objectMapper.readValue(metadataJson, Map.class);
+                        } catch (Exception ignored) {
+                            metadata = Map.of();
+                        }
+                    }
+
+                    return new PaymentResponse(
+                            rs.getObject("id", UUID.class),
+                            rs.getObject("merchant_id", UUID.class),
+                            rs.getLong("amount_minor"),
+                            rs.getString("currency"),
+                            PaymentStatus.valueOf(rs.getString("status")),
+                            CaptureMethod.valueOf(rs.getString("capture_method")),
+                            rs.getString("payment_method_token"),
+                            rs.getString("description"),
+                            metadata,
+                            rs.getObject("created_at", OffsetDateTime.class).toInstant(),
+                            rs.getObject("updated_at", OffsetDateTime.class).toInstant()
+                    );
+                },
+                params.toArray()
+        );
+
+        boolean hasMore = rows.size() > limit;
+        List<PaymentResponse> page = hasMore ? rows.subList(0, limit) : rows;
+        String nextCursor = null;
+        if (hasMore && !page.isEmpty()) {
+            PaymentResponse last = page.get(page.size() - 1);
+            nextCursor = new KeysetCursor(last.createdAt(), last.id()).encode();
+        }
+
+        return new PageResponse<>(page, hasMore, nextCursor);
     }
 
     @Transactional(readOnly = true)
