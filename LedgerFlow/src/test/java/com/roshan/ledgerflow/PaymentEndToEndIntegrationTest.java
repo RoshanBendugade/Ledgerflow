@@ -1,5 +1,6 @@
 package com.roshan.ledgerflow;
 
+import com.roshan.ledgerflow.auth.ApiKeyGenerator;
 import com.roshan.ledgerflow.payment.PaymentIntent;
 import com.roshan.ledgerflow.payment.PaymentIntentRepository;
 import com.roshan.ledgerflow.payment.PaymentStatus;
@@ -41,33 +42,33 @@ class PaymentEndToEndIntegrationTest {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    private ApiKeyGenerator apiKeyGenerator;
+
     private final HttpClient httpClient = HttpClient.newHttpClient();
 
-    private UUID createMerchant(String label) {
-        UUID merchantId = UUID.randomUUID();
-        jdbcTemplate.update(
-                "INSERT INTO merchants (id, name, email) VALUES (?, ?, ?)",
-                merchantId,
-                "E2E Merchant " + label,
-                "e2e-" + label + "-" + merchantId + "@example.com"
-        );
-        return merchantId;
+    private TestMerchants.SeededMerchant createMerchant(String label) {
+        return TestMerchants.create(jdbcTemplate, apiKeyGenerator, "e2e-" + label);
     }
 
-    private UUID createAndConfirmPayment(UUID merchantId, long amountMinor, String token) throws Exception {
+    private UUID createAndConfirmPayment(
+            TestMerchants.SeededMerchant merchant,
+            long amountMinor,
+            String token
+    ) throws Exception {
         String createBody = """
                 {
-                    "merchantId": "%s",
                     "amountMinor": %d,
                     "currency": "INR",
                     "captureMethod": "AUTOMATIC",
                     "paymentMethodToken": "%s",
                     "description": "E2E flow for %s"
                 }
-                """.formatted(merchantId, amountMinor, token, token);
+                """.formatted(amountMinor, token, token);
 
         HttpRequest createRequest = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "e2e-create-" + UUID.randomUUID())
                 .POST(HttpRequest.BodyPublishers.ofString(createBody))
@@ -86,6 +87,7 @@ class PaymentEndToEndIntegrationTest {
 
         HttpRequest confirmRequest = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents/" + paymentId + "/confirm"))
+                .header("Authorization", merchant.bearer())
                 .header("Idempotency-Key", "e2e-confirm-" + UUID.randomUUID())
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
@@ -118,8 +120,8 @@ class PaymentEndToEndIntegrationTest {
         long feesBefore = getPlatformBalance("PLATFORM_FEES");
         long clearingBefore = getPlatformBalance("PSP_CLEARING");
 
-        UUID merchantId = createMerchant("success");
-        UUID paymentId = createAndConfirmPayment(merchantId, 50000, "tok_visa_success");
+        var merchant = createMerchant("success");
+        UUID paymentId = createAndConfirmPayment(merchant, 50000, "tok_visa_success");
 
         await()
                 .atMost(Duration.ofSeconds(5))
@@ -138,13 +140,12 @@ class PaymentEndToEndIntegrationTest {
                    AND currency = 'INR'
                 """,
                 Long.class,
-                merchantId
+                merchant.merchantId()
         );
         assertEquals(49000L, merchantBalance);
         assertEquals(1000L, getPlatformBalance("PLATFORM_FEES") - feesBefore);
         assertEquals(50000L, getPlatformBalance("PSP_CLEARING") - clearingBefore);
 
-        // 1) Every ledger transaction balances (debits == credits).
         var unbalanced = jdbcTemplate.queryForList(
                 """
                 SELECT transaction_id
@@ -155,7 +156,6 @@ class PaymentEndToEndIntegrationTest {
         );
         assertTrue(unbalanced.isEmpty(), "Expected no unbalanced transactions");
 
-        // 2) Cached balances match derived sum of ledger entries.
         var drifted = jdbcTemplate.queryForList(
                 """
                 SELECT a.id, a.balance_minor,
@@ -171,8 +171,8 @@ class PaymentEndToEndIntegrationTest {
 
     @Test
     void tokDeclinedShouldFailWithNoLedgerRows() throws Exception {
-        UUID merchantId = createMerchant("declined");
-        UUID paymentId = createAndConfirmPayment(merchantId, 50000, "tok_declined");
+        var merchant = createMerchant("declined");
+        UUID paymentId = createAndConfirmPayment(merchant, 50000, "tok_declined");
 
         await()
                 .atMost(Duration.ofSeconds(5))
@@ -192,8 +192,8 @@ class PaymentEndToEndIntegrationTest {
 
     @Test
     void tokTimeoutShouldFailWithPspTimeoutCode() throws Exception {
-        UUID merchantId = createMerchant("timeout");
-        UUID paymentId = createAndConfirmPayment(merchantId, 50000, "tok_timeout");
+        var merchant = createMerchant("timeout");
+        UUID paymentId = createAndConfirmPayment(merchant, 50000, "tok_timeout");
 
         await()
                 .atMost(Duration.ofSeconds(5))

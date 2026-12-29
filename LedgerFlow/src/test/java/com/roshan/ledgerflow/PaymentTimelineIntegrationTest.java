@@ -1,5 +1,6 @@
 package com.roshan.ledgerflow;
 
+import com.roshan.ledgerflow.auth.ApiKeyGenerator;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -36,36 +37,32 @@ class PaymentTimelineIntegrationTest {
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
+    private ApiKeyGenerator apiKeyGenerator;
+
+    @Autowired
     private ObjectMapper objectMapper;
 
     private final HttpClient httpClient = HttpClient.newHttpClient();
 
-    private UUID createMerchant() {
-        UUID merchantId = UUID.randomUUID();
-        jdbcTemplate.update(
-                "INSERT INTO merchants (id, name, email) VALUES (?, ?, ?)",
-                merchantId,
-                "Timeline Merchant",
-                "timeline-" + merchantId + "@example.com"
-        );
-        return merchantId;
+    private TestMerchants.SeededMerchant createMerchant() {
+        return TestMerchants.create(jdbcTemplate, apiKeyGenerator, "timeline");
     }
 
-    private UUID createAndConfirm(UUID merchantId, String token) throws Exception {
+    private UUID createAndConfirm(TestMerchants.SeededMerchant merchant, String token) throws Exception {
         String body = """
                 {
-                    "merchantId": "%s",
                     "amountMinor": 50000,
                     "currency": "INR",
                     "captureMethod": "AUTOMATIC",
                     "paymentMethodToken": "%s",
                     "description": "Timeline test"
                 }
-                """.formatted(merchantId, token);
+                """.formatted(token);
 
         HttpResponse<String> created = httpClient.send(
                 HttpRequest.newBuilder()
                         .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                        .header("Authorization", merchant.bearer())
                         .header("Content-Type", "application/json")
                         .header("Idempotency-Key", "tl-create-" + UUID.randomUUID())
                         .POST(HttpRequest.BodyPublishers.ofString(body))
@@ -78,6 +75,7 @@ class PaymentTimelineIntegrationTest {
         HttpResponse<String> confirmed = httpClient.send(
                 HttpRequest.newBuilder()
                         .uri(URI.create("http://localhost:" + port + "/v1/payment-intents/" + id + "/confirm"))
+                        .header("Authorization", merchant.bearer())
                         .header("Idempotency-Key", "tl-confirm-" + UUID.randomUUID())
                         .POST(HttpRequest.BodyPublishers.noBody())
                         .build(),
@@ -87,10 +85,11 @@ class PaymentTimelineIntegrationTest {
         return id;
     }
 
-    private HttpResponse<String> getEvents(UUID paymentId) throws Exception {
+    private HttpResponse<String> getEvents(TestMerchants.SeededMerchant merchant, UUID paymentId) throws Exception {
         return httpClient.send(
                 HttpRequest.newBuilder()
                         .uri(URI.create("http://localhost:" + port + "/v1/payment-intents/" + paymentId + "/events"))
+                        .header("Authorization", merchant.bearer())
                         .GET()
                         .build(),
                 HttpResponse.BodyHandlers.ofString()
@@ -99,10 +98,11 @@ class PaymentTimelineIntegrationTest {
 
     @Test
     void shouldRecordFullSuccessTimelineInOrder() throws Exception {
-        UUID paymentId = createAndConfirm(createMerchant(), "tok_visa_success");
+        var merchant = createMerchant();
+        UUID paymentId = createAndConfirm(merchant, "tok_visa_success");
 
         await().atMost(Duration.ofSeconds(5)).pollInterval(Duration.ofMillis(50)).untilAsserted(() -> {
-            HttpResponse<String> resp = getEvents(paymentId);
+            HttpResponse<String> resp = getEvents(merchant, paymentId);
             assertEquals(200, resp.statusCode());
             JsonNode events = objectMapper.readTree(resp.body());
             assertEquals(3, events.size());
@@ -117,10 +117,11 @@ class PaymentTimelineIntegrationTest {
 
     @Test
     void shouldRecordFailureCodeOnFailedEvent() throws Exception {
-        UUID paymentId = createAndConfirm(createMerchant(), "tok_timeout");
+        var merchant = createMerchant();
+        UUID paymentId = createAndConfirm(merchant, "tok_timeout");
 
         await().atMost(Duration.ofSeconds(5)).pollInterval(Duration.ofMillis(50)).untilAsserted(() -> {
-            HttpResponse<String> resp = getEvents(paymentId);
+            HttpResponse<String> resp = getEvents(merchant, paymentId);
             assertEquals(200, resp.statusCode());
             JsonNode events = objectMapper.readTree(resp.body());
             assertEquals(3, events.size());
@@ -132,7 +133,8 @@ class PaymentTimelineIntegrationTest {
 
     @Test
     void shouldReturn404ForUnknownPaymentEvents() throws Exception {
-        HttpResponse<String> resp = getEvents(UUID.randomUUID());
+        var merchant = createMerchant();
+        HttpResponse<String> resp = getEvents(merchant, UUID.randomUUID());
         assertEquals(404, resp.statusCode());
     }
 }

@@ -1,5 +1,6 @@
 package com.roshan.ledgerflow;
 
+import com.roshan.ledgerflow.auth.ApiKeyGenerator;
 import com.roshan.ledgerflow.ledger.LedgerService;
 import com.roshan.ledgerflow.money.Money;
 import com.roshan.ledgerflow.payment.CaptureMethod;
@@ -46,19 +47,15 @@ class LedgerReadIntegrationTest {
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
+    private ApiKeyGenerator apiKeyGenerator;
+
+    @Autowired
     private ObjectMapper objectMapper;
 
     private final HttpClient httpClient = HttpClient.newHttpClient();
 
-    private UUID createMerchant() {
-        UUID merchantId = UUID.randomUUID();
-        jdbcTemplate.update(
-                "INSERT INTO merchants (id, name, email) VALUES (?, ?, ?)",
-                merchantId,
-                "Ledger Read Merchant",
-                "lread-" + merchantId + "@example.com"
-        );
-        return merchantId;
+    private TestMerchants.SeededMerchant createMerchant() {
+        return TestMerchants.create(jdbcTemplate, apiKeyGenerator, "lread");
     }
 
     private PaymentIntent capturePayment(UUID merchantId, long amountPaise) {
@@ -78,24 +75,26 @@ class LedgerReadIntegrationTest {
         return saved;
     }
 
-    private HttpResponse<String> get(String pathAndQuery) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder()
+    private HttpResponse<String> get(TestMerchants.SeededMerchant merchant, String pathAndQuery) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + pathAndQuery))
-                .GET()
-                .build();
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                .GET();
+        if (merchant != null) {
+            builder.header("Authorization", merchant.bearer());
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     @Test
     void shouldReturnZeroBalanceAndEmptyEntriesForNewMerchant() throws Exception {
-        UUID merchantId = createMerchant();
+        var merchant = createMerchant();
 
-        HttpResponse<String> bal = get("/v1/balance?merchantId=" + merchantId);
+        HttpResponse<String> bal = get(merchant, "/v1/balance");
         assertEquals(200, bal.statusCode(), bal.body());
         JsonNode balJson = objectMapper.readTree(bal.body());
         assertEquals(0L, balJson.get("availableMinor").asLong());
 
-        HttpResponse<String> entries = get("/v1/ledger/entries?merchantId=" + merchantId);
+        HttpResponse<String> entries = get(merchant, "/v1/ledger/entries");
         assertEquals(200, entries.statusCode(), entries.body());
         JsonNode entriesJson = objectMapper.readTree(entries.body());
         assertEquals(0, entriesJson.get("data").size());
@@ -103,20 +102,21 @@ class LedgerReadIntegrationTest {
     }
 
     @Test
-    void shouldReturn404ForUnknownMerchant() throws Exception {
-        HttpResponse<String> response = get("/v1/balance?merchantId=" + UUID.randomUUID());
-        assertEquals(404, response.statusCode());
+    void shouldReturn401WithoutApiKey() throws Exception {
+        HttpResponse<String> response = get(null, "/v1/balance");
+        assertEquals(401, response.statusCode());
     }
 
     @Test
     void shouldReturnAccurateBalanceAndPaginateEntriesByIdDesc() throws Exception {
-        UUID merchantId = createMerchant();
-        PaymentIntent p1 = capturePayment(merchantId, 50000);
-        capturePayment(merchantId, 50000);
+        var merchant = createMerchant();
+        PaymentIntent p1 = capturePayment(merchant.merchantId(), 50000);
+        capturePayment(merchant.merchantId(), 50000);
 
         // Post one refund via HTTP endpoint -> 49000 + 49000 - 20000 = 78000.
         HttpRequest refundReq = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/refunds"))
+                .header("Authorization", merchant.bearer())
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "lread-refund-" + UUID.randomUUID())
                 .POST(HttpRequest.BodyPublishers.ofString("""
@@ -130,7 +130,7 @@ class LedgerReadIntegrationTest {
         HttpResponse<String> refundResp = httpClient.send(refundReq, HttpResponse.BodyHandlers.ofString());
         assertEquals(201, refundResp.statusCode(), refundResp.body());
 
-        HttpResponse<String> bal = get("/v1/balance?merchantId=" + merchantId);
+        HttpResponse<String> bal = get(merchant, "/v1/balance");
         assertEquals(200, bal.statusCode(), bal.body());
         assertEquals(78000L, objectMapper.readTree(bal.body()).get("availableMinor").asLong());
 
@@ -138,9 +138,9 @@ class LedgerReadIntegrationTest {
         List<Long> ids = new ArrayList<>();
         String cursor = null;
         do {
-            String url = "/v1/ledger/entries?merchantId=" + merchantId + "&limit=1"
+            String url = "/v1/ledger/entries?limit=1"
                     + (cursor != null ? "&cursor=" + cursor : "");
-            HttpResponse<String> resp = get(url);
+            HttpResponse<String> resp = get(merchant, url);
             assertEquals(200, resp.statusCode(), resp.body());
 
             JsonNode root = objectMapper.readTree(resp.body());
@@ -159,8 +159,8 @@ class LedgerReadIntegrationTest {
 
     @Test
     void shouldRejectInvalidLedgerCursor() throws Exception {
-        UUID merchantId = createMerchant();
-        HttpResponse<String> response = get("/v1/ledger/entries?merchantId=" + merchantId + "&cursor=invalid!!!");
+        var merchant = createMerchant();
+        HttpResponse<String> response = get(merchant, "/v1/ledger/entries?cursor=invalid!!!");
         assertEquals(400, response.statusCode());
     }
 }

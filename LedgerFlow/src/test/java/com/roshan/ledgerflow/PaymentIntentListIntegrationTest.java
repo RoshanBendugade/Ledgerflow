@@ -1,5 +1,6 @@
 package com.roshan.ledgerflow;
 
+import com.roshan.ledgerflow.auth.ApiKeyGenerator;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -35,19 +36,15 @@ class PaymentIntentListIntegrationTest {
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
+    private ApiKeyGenerator apiKeyGenerator;
+
+    @Autowired
     private ObjectMapper objectMapper;
 
     private final HttpClient httpClient = HttpClient.newHttpClient();
 
-    private UUID createMerchant() {
-        UUID merchantId = UUID.randomUUID();
-        jdbcTemplate.update(
-                "INSERT INTO merchants (id, name, email) VALUES (?, ?, ?)",
-                merchantId,
-                "List Test Merchant",
-                "list-" + merchantId + "@example.com"
-        );
-        return merchantId;
+    private TestMerchants.SeededMerchant createMerchant() {
+        return TestMerchants.create(jdbcTemplate, apiKeyGenerator, "list");
     }
 
     private UUID insertPayment(UUID merchantId, String status, String isoCreatedAt) {
@@ -68,9 +65,10 @@ class PaymentIntentListIntegrationTest {
         return id;
     }
 
-    private HttpResponse<String> get(String pathAndQuery) throws Exception {
+    private HttpResponse<String> get(TestMerchants.SeededMerchant merchant, String pathAndQuery) throws Exception {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + pathAndQuery))
+                .header("Authorization", merchant.bearer())
                 .GET()
                 .build();
         return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
@@ -78,20 +76,19 @@ class PaymentIntentListIntegrationTest {
 
     @Test
     void shouldPaginateWithMicrosecondPrecisionWithoutSkipsOrDuplicates() throws Exception {
-        UUID merchantId = createMerchant();
-        // Same millisecond, distinct microseconds!
-        UUID p1 = insertPayment(merchantId, "SUCCEEDED", "2026-12-29T10:00:00.123001Z");
-        UUID p2 = insertPayment(merchantId, "SUCCEEDED", "2026-12-29T10:00:00.123002Z");
-        UUID p3 = insertPayment(merchantId, "SUCCEEDED", "2026-12-29T10:00:00.123003Z");
+        var merchant = createMerchant();
+        UUID p1 = insertPayment(merchant.merchantId(), "SUCCEEDED", "2026-12-29T10:00:00.123001Z");
+        UUID p2 = insertPayment(merchant.merchantId(), "SUCCEEDED", "2026-12-29T10:00:00.123002Z");
+        UUID p3 = insertPayment(merchant.merchantId(), "SUCCEEDED", "2026-12-29T10:00:00.123003Z");
 
         List<UUID> seen = new ArrayList<>();
         String cursor = null;
         int pages = 0;
 
         do {
-            String url = "/v1/payment-intents?merchantId=" + merchantId + "&limit=1"
+            String url = "/v1/payment-intents?limit=1"
                     + (cursor != null ? "&cursor=" + cursor : "");
-            HttpResponse<String> response = get(url);
+            HttpResponse<String> response = get(merchant, url);
             assertEquals(200, response.statusCode(), response.body());
 
             JsonNode root = objectMapper.readTree(response.body());
@@ -111,18 +108,18 @@ class PaymentIntentListIntegrationTest {
 
     @Test
     void shouldFilterByStatusAndDateRange() throws Exception {
-        UUID merchantId = createMerchant();
-        UUID match = insertPayment(merchantId, "SUCCEEDED", "2026-12-20T12:00:00Z");
-        insertPayment(merchantId, "FAILED", "2026-12-20T12:00:00Z");
-        insertPayment(merchantId, "SUCCEEDED", "2026-12-10T12:00:00Z");
-        insertPayment(merchantId, "SUCCEEDED", "2026-12-25T12:00:00Z");
+        var merchant = createMerchant();
+        UUID match = insertPayment(merchant.merchantId(), "SUCCEEDED", "2026-12-20T12:00:00Z");
+        insertPayment(merchant.merchantId(), "FAILED", "2026-12-20T12:00:00Z");
+        insertPayment(merchant.merchantId(), "SUCCEEDED", "2026-12-10T12:00:00Z");
+        insertPayment(merchant.merchantId(), "SUCCEEDED", "2026-12-25T12:00:00Z");
 
-        String url = "/v1/payment-intents?merchantId=" + merchantId
-                + "&status=SUCCEEDED"
+        String url = "/v1/payment-intents"
+                + "?status=SUCCEEDED"
                 + "&createdAfter=2026-12-15T00:00:00Z"
                 + "&createdBefore=2026-12-22T00:00:00Z";
 
-        HttpResponse<String> response = get(url);
+        HttpResponse<String> response = get(merchant, url);
         assertEquals(200, response.statusCode(), response.body());
 
         JsonNode root = objectMapper.readTree(response.body());
@@ -133,12 +130,12 @@ class PaymentIntentListIntegrationTest {
 
     @Test
     void shouldRejectInvalidCursorAndOversizedLimit() throws Exception {
-        UUID merchantId = createMerchant();
+        var merchant = createMerchant();
 
-        HttpResponse<String> badCursor = get("/v1/payment-intents?merchantId=" + merchantId + "&cursor=not-valid");
+        HttpResponse<String> badCursor = get(merchant, "/v1/payment-intents?cursor=not-valid");
         assertEquals(400, badCursor.statusCode());
 
-        HttpResponse<String> badLimit = get("/v1/payment-intents?merchantId=" + merchantId + "&limit=101");
+        HttpResponse<String> badLimit = get(merchant, "/v1/payment-intents?limit=101");
         assertEquals(400, badLimit.statusCode());
     }
 }

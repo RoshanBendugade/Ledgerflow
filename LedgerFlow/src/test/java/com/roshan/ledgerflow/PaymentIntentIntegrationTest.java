@@ -1,16 +1,6 @@
-
 package com.roshan.ledgerflow;
 
-import java.util.HashSet;
-import java.util.Set;
-import java.util.List;
-import java.util.ArrayList;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-
+import com.roshan.ledgerflow.auth.ApiKeyGenerator;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -22,10 +12,19 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -38,7 +37,6 @@ import static org.junit.jupiter.api.Assertions.*;
                 "psp.dispatch.enabled=false"
         }
 )
-
 @Import(TestcontainersConfiguration.class)
 class PaymentIntentIntegrationTest {
 
@@ -48,10 +46,50 @@ class PaymentIntentIntegrationTest {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    private ApiKeyGenerator apiKeyGenerator;
+
     private final HttpClient httpClient = HttpClient.newHttpClient();
+
+    private TestMerchants.SeededMerchant createMerchant(String label) {
+        return TestMerchants.create(jdbcTemplate, apiKeyGenerator, label);
+    }
+
+    private UUID createPaymentIntent(TestMerchants.SeededMerchant merchant, String idempotencyKey) throws Exception {
+        String requestBody = """
+                {
+                    "amountMinor": 50000,
+                    "currency": "INR",
+                    "captureMethod": "AUTOMATIC",
+                    "description": "Confirm test payment"
+                }
+                """;
+
+        HttpRequest postRequest = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", idempotencyKey)
+                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+                .build();
+
+        HttpResponse<String> response = httpClient.send(
+                postRequest,
+                HttpResponse.BodyHandlers.ofString()
+        );
+
+        assertEquals(201, response.statusCode(), response.body());
+
+        Matcher matcher = Pattern.compile("\"id\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"")
+                .matcher(response.body());
+        assertTrue(matcher.find(), "Payment ID should be present");
+
+        return UUID.fromString(matcher.group(1));
+    }
 
     @Test
     void shouldRejectInvalidPaymentRequest() throws Exception {
+        var merchant = createMerchant("invalid-req");
 
         String requestBody = """
                 {
@@ -63,6 +101,7 @@ class PaymentIntentIntegrationTest {
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "invalid-request-001")
                 .POST(HttpRequest.BodyPublishers.ofString(requestBody))
@@ -74,65 +113,21 @@ class PaymentIntentIntegrationTest {
         );
 
         assertEquals(400, response.statusCode());
-
         assertTrue(response.body().contains("\"status\":400"));
         assertTrue(response.body().contains("\"error\":\"Bad Request\""));
         assertTrue(response.body().contains("\"message\":\"Validation failed\""));
-        assertTrue(response.body().contains("\"merchantId\""));
         assertTrue(response.body().contains("\"amountMinor\""));
-    }
-
-    private UUID createMerchantAndPaymentIntent(String idempotencyKey) throws Exception {
-        UUID merchantId = UUID.randomUUID();
-
-        jdbcTemplate.update(
-                """
-                INSERT INTO merchants (id, name, email)
-                VALUES (?, ?, ?)
-                """,
-                merchantId,
-                "Confirm Test Merchant",
-                "confirm-" + merchantId + "@example.com"
-        );
-
-        String requestBody = """
-                {
-                    "merchantId": "%s",
-                    "amountMinor": 50000,
-                    "currency": "INR",
-                    "captureMethod": "AUTOMATIC",
-                    "description": "Confirm test payment"
-                }
-                """.formatted(merchantId);
-
-        HttpRequest postRequest = HttpRequest.newBuilder()
-                .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
-                .header("Content-Type", "application/json")
-                .header("Idempotency-Key", idempotencyKey)
-                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
-                .build();
-
-        HttpResponse<String> response = httpClient.send(
-                postRequest,
-                HttpResponse.BodyHandlers.ofString()
-        );
-
-        assertEquals(201, response.statusCode());
-
-        Matcher matcher = Pattern.compile("\"id\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"")
-                .matcher(response.body());
-        assertTrue(matcher.find(), "Payment ID should be present");
-
-        return UUID.fromString(matcher.group(1));
     }
 
     @Test
     void shouldReplayDuplicateConfirmRequestWithSameKey() throws Exception {
-        UUID paymentId = createMerchantAndPaymentIntent("create-for-confirm-replay-001");
+        var merchant = createMerchant("confirm-replay");
+        UUID paymentId = createPaymentIntent(merchant, "create-for-confirm-replay-001");
 
         HttpRequest confirmRequest = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port +
                         "/v1/payment-intents/" + paymentId + "/confirm"))
+                .header("Authorization", merchant.bearer())
                 .header("Idempotency-Key", "confirm-same-key-001")
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
@@ -155,8 +150,11 @@ class PaymentIntentIntegrationTest {
 
     @Test
     void shouldReturn400ForInvalidUuidPathVariable() throws Exception {
+        var merchant = createMerchant("bad-uuid");
+
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents/not-a-uuid"))
+                .header("Authorization", merchant.bearer())
                 .GET()
                 .build();
 
@@ -167,8 +165,11 @@ class PaymentIntentIntegrationTest {
 
     @Test
     void shouldReturn405ForUnsupportedHttpMethod() throws Exception {
+        var merchant = createMerchant("bad-method");
+
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
                 .DELETE()
                 .build();
 
@@ -179,8 +180,11 @@ class PaymentIntentIntegrationTest {
 
     @Test
     void shouldReturn404ForUnknownUrl() throws Exception {
+        var merchant = createMerchant("unknown-url");
+
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/does-not-exist"))
+                .header("Authorization", merchant.bearer())
                 .GET()
                 .build();
 
@@ -189,10 +193,10 @@ class PaymentIntentIntegrationTest {
         assertTrue(response.body().contains("\"status\":404"));
     }
 
-
     @Test
     void shouldGiveOne202AndOne409ForConcurrentConfirmsWithDifferentKeys() throws Exception {
-        UUID paymentId = createMerchantAndPaymentIntent("create-for-confirm-concurrent-001");
+        var merchant = createMerchant("confirm-concurrent");
+        UUID paymentId = createPaymentIntent(merchant, "create-for-confirm-concurrent-001");
 
         CountDownLatch readyLatch = new CountDownLatch(2);
         CountDownLatch startLatch = new CountDownLatch(1);
@@ -211,6 +215,7 @@ class PaymentIntentIntegrationTest {
                     HttpRequest request = HttpRequest.newBuilder()
                             .uri(URI.create("http://localhost:" + port +
                                     "/v1/payment-intents/" + paymentId + "/confirm"))
+                            .header("Authorization", merchant.bearer())
                             .header("Idempotency-Key", key)
                             .POST(HttpRequest.BodyPublishers.noBody())
                             .build();
@@ -245,26 +250,20 @@ class PaymentIntentIntegrationTest {
 
     @Test
     void shouldRejectPaymentAmountBelow50Paise() throws Exception {
-        UUID merchantId = UUID.randomUUID();
-        jdbcTemplate.update(
-                "INSERT INTO merchants (id, name, email) VALUES (?, ?, ?)",
-                merchantId,
-                "Tiny Amount Merchant",
-                "tiny-" + merchantId + "@example.com"
-        );
+        var merchant = createMerchant("tiny");
 
         String requestBody = """
                 {
-                    "merchantId": "%s",
                     "amountMinor": 49,
                     "currency": "INR",
                     "captureMethod": "AUTOMATIC",
                     "description": "Too small for platform fee"
                 }
-                """.formatted(merchantId);
+                """;
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "tiny-amount-049")
                 .POST(HttpRequest.BodyPublishers.ofString(requestBody))
@@ -282,20 +281,20 @@ class PaymentIntentIntegrationTest {
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM payment_intents WHERE merchant_id = ?",
                 Integer.class,
-                merchantId
+                merchant.merchantId()
         );
         assertEquals(0, count);
     }
 
-
     @Test
     void shouldReturn409WithCodeWhenConfirmingAlreadyConfirmedPaymentSequentially() throws Exception {
-        UUID paymentId = createMerchantAndPaymentIntent("create-for-seq-confirm-001");
+        var merchant = createMerchant("seq-confirm");
+        UUID paymentId = createPaymentIntent(merchant, "create-for-seq-confirm-001");
 
-        // 1. First confirm succeeds (202 -> PROCESSING).
         HttpRequest firstConfirm = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port +
                         "/v1/payment-intents/" + paymentId + "/confirm"))
+                .header("Authorization", merchant.bearer())
                 .header("Idempotency-Key", "seq-confirm-key-1")
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
@@ -306,10 +305,10 @@ class PaymentIntentIntegrationTest {
         );
         assertEquals(202, firstResponse.statusCode());
 
-        // 2. Second confirm with a NEW key hits InvalidStateTransitionException (not optimistic lock).
         HttpRequest secondConfirm = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port +
                         "/v1/payment-intents/" + paymentId + "/confirm"))
+                .header("Authorization", merchant.bearer())
                 .header("Idempotency-Key", "seq-confirm-key-2")
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
@@ -326,8 +325,11 @@ class PaymentIntentIntegrationTest {
 
     @Test
     void shouldReturn400ForMalformedJson() throws Exception {
+        var merchant = createMerchant("malformed");
+
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "malformed-json-001")
                 .POST(HttpRequest.BodyPublishers.ofString("{not valid json"))
@@ -342,47 +344,15 @@ class PaymentIntentIntegrationTest {
         assertTrue(response.body().contains("Malformed JSON request body"));
     }
 
-
-
-    @Test
-    void shouldReturnNotFoundForInvalidMerchant() throws Exception {
-
-        String requestBody = """
-                {
-                    "merchantId": "%s",
-                    "amountMinor": 50000,
-                    "currency": "INR",
-                    "captureMethod": "AUTOMATIC",
-                    "description": "Test payment"
-                }
-                """.formatted(UUID.randomUUID());
-
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
-                .header("Content-Type", "application/json")
-                .header("Idempotency-Key", "invalid-merchant-001")
-                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
-                .build();
-
-        HttpResponse<String> response = httpClient.send(
-                request,
-                HttpResponse.BodyHandlers.ofString()
-        );
-
-        assertEquals(404, response.statusCode());
-        assertTrue(response.body().contains("\"status\":404"));
-        assertTrue(response.body().contains("\"error\":\"Not Found\""));
-        assertTrue(response.body().contains("\"message\":\"Merchant not found\""));
-    }
-
     @Test
     void shouldReturnNotFoundForInvalidPaymentIntent() throws Exception {
-
+        var merchant = createMerchant("missing-pi");
         UUID randomPaymentId = UUID.randomUUID();
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port +
                         "/v1/payment-intents/" + randomPaymentId))
+                .header("Authorization", merchant.bearer())
                 .GET()
                 .build();
 
@@ -399,41 +369,25 @@ class PaymentIntentIntegrationTest {
 
     @Test
     void shouldCreateAndRetrievePaymentIntent() throws Exception {
+        var merchant = createMerchant("create-get");
 
-        // 1. Create a merchant in the temporary test database.
-        UUID merchantId = UUID.randomUUID();
-
-        jdbcTemplate.update(
-                """
-                INSERT INTO merchants (id, name, email)
-                VALUES (?, ?, ?)
-                """,
-                merchantId,
-                "Test Merchant",
-                "test-" + merchantId + "@example.com"
-        );
-
-        // 2. Prepare the payment creation request.
         String requestBody = """
                 {
-                    "merchantId": "%s",
                     "amountMinor": 50000,
                     "currency": "INR",
                     "captureMethod": "AUTOMATIC",
                     "description": "Integration test payment"
                 }
-                """.formatted(merchantId);
+                """;
 
         HttpRequest postRequest = HttpRequest.newBuilder()
-                .uri(URI.create(
-                        "http://localhost:" + port + "/v1/payment-intents"
-                ))
+                .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "create-payment-001")
                 .POST(HttpRequest.BodyPublishers.ofString(requestBody))
                 .build();
 
-        // 3. Send POST request.
         HttpResponse<String> postResponse = httpClient.send(
                 postRequest,
                 HttpResponse.BodyHandlers.ofString()
@@ -441,23 +395,14 @@ class PaymentIntentIntegrationTest {
 
         assertEquals(201, postResponse.statusCode());
 
-        // Extract the generated payment UUID from the response.
-        Pattern pattern = Pattern.compile(
-                "\"id\"\\s*:\\s*\"([0-9a-fA-F-]{36})\""
-        );
-
-        Matcher matcher = pattern.matcher(postResponse.body());
-
+        Matcher matcher = Pattern.compile("\"id\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"")
+                .matcher(postResponse.body());
         assertTrue(matcher.find(), "Payment ID should be present");
-
         UUID paymentId = UUID.fromString(matcher.group(1));
 
-        // 4. Retrieve the payment using GET.
         HttpRequest getRequest = HttpRequest.newBuilder()
-                .uri(URI.create(
-                        "http://localhost:" + port
-                                + "/v1/payment-intents/" + paymentId
-                ))
+                .uri(URI.create("http://localhost:" + port + "/v1/payment-intents/" + paymentId))
+                .header("Authorization", merchant.bearer())
                 .GET()
                 .build();
 
@@ -471,7 +416,6 @@ class PaymentIntentIntegrationTest {
         assertTrue(getResponse.body().contains("50000"));
         assertTrue(getResponse.body().contains("REQUIRES_CONFIRMATION"));
 
-        // 5. Verify that PostgreSQL actually stored the payment.
         Integer count = jdbcTemplate.queryForObject(
                 """
                 SELECT COUNT(*)
@@ -480,42 +424,27 @@ class PaymentIntentIntegrationTest {
                 """,
                 Integer.class,
                 paymentId,
-                merchantId
+                merchant.merchantId()
         );
-
         assertEquals(1, count);
     }
 
     @Test
     void shouldReturnSameResponseForDuplicateIdempotentRequest() throws Exception {
+        var merchant = createMerchant("dup-idem");
 
-        // 1. Create a merchant.
-        UUID merchantId = UUID.randomUUID();
-
-        jdbcTemplate.update(
-                """
-                INSERT INTO merchants (id, name, email)
-                VALUES (?, ?, ?)
-                """,
-                merchantId,
-                "Idempotency Test Merchant",
-                "idem-" + merchantId + "@example.com"
-        );
-
-        // 2. Prepare the payment request.
         String requestBody = """
             {
-                "merchantId": "%s",
                 "amountMinor": 10000,
                 "currency": "INR",
                 "captureMethod": "AUTOMATIC",
                 "description": "Idempotency test payment"
             }
-            """.formatted(merchantId);
+            """;
 
-        // 3. Send the first POST request.
         HttpRequest firstRequest = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "duplicate-payment-001")
                 .POST(HttpRequest.BodyPublishers.ofString(requestBody))
@@ -526,9 +455,9 @@ class PaymentIntentIntegrationTest {
                 HttpResponse.BodyHandlers.ofString()
         );
 
-        // 4. Send the exact same request with the same key.
         HttpRequest secondRequest = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
+                .header("Authorization", merchant.bearer())
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", "duplicate-payment-001")
                 .POST(HttpRequest.BodyPublishers.ofString(requestBody))
@@ -539,164 +468,85 @@ class PaymentIntentIntegrationTest {
                 HttpResponse.BodyHandlers.ofString()
         );
 
-        // 5. Both responses should be identical.
         assertEquals(201, firstResponse.statusCode());
         assertEquals(201, secondResponse.statusCode());
-
         assertEquals(firstResponse.body(), secondResponse.body());
 
-        // 6. Verify only one payment was created.
         Integer count = jdbcTemplate.queryForObject(
-                """
-                SELECT COUNT(*)
-                FROM payment_intents
-                WHERE merchant_id = ?
-                """,
+                "SELECT COUNT(*) FROM payment_intents WHERE merchant_id = ?",
                 Integer.class,
-                merchantId
+                merchant.merchantId()
         );
-
         assertEquals(1, count);
     }
 
-
     @Test
     void shouldHandle200ConcurrentIdenticalRequests() throws Exception {
-
         int numberOfRequests = 200;
         String idempotencyKey = "concurrent-payment-001";
+        var merchant = createMerchant("concurrent-200");
 
-        // 1. Create a merchant.
-        UUID merchantId = UUID.randomUUID();
-
-        jdbcTemplate.update(
-                """
-                INSERT INTO merchants (id, name, email)
-                VALUES (?, ?, ?)
-                """,
-                merchantId,
-                "Concurrency Test Merchant",
-                "concurrent-" + merchantId + "@example.com"
-        );
-
-        // 2. Prepare one identical request body for all 200 requests.
         String requestBody = """
             {
-                "merchantId": "%s",
                 "amountMinor": 25000,
                 "currency": "INR",
                 "captureMethod": "AUTOMATIC",
                 "description": "Concurrent payment test"
             }
-            """.formatted(merchantId);
+            """;
 
-        // 3. Create synchronization tools.
         CountDownLatch readyLatch = new CountDownLatch(numberOfRequests);
         CountDownLatch startLatch = new CountDownLatch(1);
-
-        ExecutorService executor =
-                Executors.newFixedThreadPool(numberOfRequests);
-
+        ExecutorService executor = Executors.newFixedThreadPool(numberOfRequests);
         List<Future<HttpResponse<String>>> futures = new ArrayList<>();
 
         try {
-
-            // 4. Submit all 200 requests to the executor.
             for (int i = 0; i < numberOfRequests; i++) {
-
                 Future<HttpResponse<String>> future = executor.submit(() -> {
-
-                    // Signal that this worker is ready.
                     readyLatch.countDown();
-
-                    // Wait until all workers are ready.
                     if (!startLatch.await(30, TimeUnit.SECONDS)) {
-                        throw new IllegalStateException(
-                                "Timed out waiting for concurrent start"
-                        );
+                        throw new IllegalStateException("Timed out waiting for concurrent start");
                     }
 
                     HttpRequest request = HttpRequest.newBuilder()
-                            .uri(URI.create(
-                                    "http://localhost:" + port +
-                                            "/v1/payment-intents"
-                            ))
+                            .uri(URI.create("http://localhost:" + port + "/v1/payment-intents"))
                             .timeout(java.time.Duration.ofSeconds(90))
+                            .header("Authorization", merchant.bearer())
                             .header("Content-Type", "application/json")
                             .header("Idempotency-Key", idempotencyKey)
                             .POST(HttpRequest.BodyPublishers.ofString(requestBody))
                             .build();
 
-                    return httpClient.send(
-                            request,
-                            HttpResponse.BodyHandlers.ofString()
-                    );
+                    return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
                 });
-
                 futures.add(future);
             }
 
-            // 5. Wait until all 200 workers are ready.
-            assertTrue(
-                    readyLatch.await(30, TimeUnit.SECONDS),
-                    "All workers should be ready before starting"
-            );
-
-            // 6. Release all workers together.
+            assertTrue(readyLatch.await(30, TimeUnit.SECONDS), "All workers should be ready before starting");
             startLatch.countDown();
 
-            // 7. Collect and verify all responses.
-            Pattern pattern = Pattern.compile(
-                    "\"id\"\\s*:\\s*\"([0-9a-fA-F-]{36})\""
-            );
-
+            Pattern pattern = Pattern.compile("\"id\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"");
             Set<UUID> paymentIds = new HashSet<>();
 
             for (Future<HttpResponse<String>> future : futures) {
-
-                HttpResponse<String> response =
-                        future.get(120, TimeUnit.SECONDS);
-
-                assertEquals(
-                        201,
-                        response.statusCode(),
-                        "Every request should return HTTP 201. Response: "
-                                + response.body()
-                );
-
+                HttpResponse<String> response = future.get(120, TimeUnit.SECONDS);
+                assertEquals(201, response.statusCode(),
+                        "Every request should return HTTP 201. Response: " + response.body());
                 Matcher matcher = pattern.matcher(response.body());
-
-                assertTrue(
-                        matcher.find(),
-                        "Every response should contain a payment ID"
-                );
-
+                assertTrue(matcher.find(), "Every response should contain a payment ID");
                 paymentIds.add(UUID.fromString(matcher.group(1)));
             }
 
-            // 8. All requests must return the same payment ID.
-            assertEquals(
-                    1,
-                    paymentIds.size(),
-                    "All 200 responses should contain the same payment ID"
-            );
-
+            assertEquals(1, paymentIds.size(), "All 200 responses should contain the same payment ID");
             UUID paymentId = paymentIds.iterator().next();
 
-            // 9. Verify exactly one payment intent exists.
             Integer paymentCount = jdbcTemplate.queryForObject(
-                    """
-                    SELECT COUNT(*)
-                    FROM payment_intents
-                    WHERE merchant_id = ?
-                    """,
+                    "SELECT COUNT(*) FROM payment_intents WHERE merchant_id = ?",
                     Integer.class,
-                    merchantId
+                    merchant.merchantId()
             );
-
             assertEquals(1, paymentCount);
 
-            // 10. Verify exactly one idempotency record exists.
             Integer idempotencyCount = jdbcTemplate.queryForObject(
                     """
                     SELECT COUNT(*)
@@ -705,24 +555,16 @@ class PaymentIntentIntegrationTest {
                       AND idem_key = ?
                     """,
                     Integer.class,
-                    merchantId,
+                    merchant.merchantId(),
                     idempotencyKey
             );
-
             assertEquals(1, idempotencyCount);
 
-            System.out.println(
-                    "All 200 requests returned payment ID: " + paymentId
-            );
-
+            System.out.println("All 200 requests returned payment ID: " + paymentId);
         } finally {
-
-            // Always release waiting workers and stop the executor.
             startLatch.countDown();
             executor.shutdownNow();
             executor.awaitTermination(10, TimeUnit.SECONDS);
         }
     }
-
-
 }
