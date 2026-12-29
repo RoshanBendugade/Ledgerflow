@@ -5,6 +5,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -17,6 +19,8 @@ public class PaymentEventService {
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
     private final PaymentIntentRepository paymentIntentRepository;
+    private static final Logger log = LoggerFactory.getLogger(PaymentEventService.class);
+
 
     public PaymentEventService(
             JdbcTemplate jdbcTemplate,
@@ -70,15 +74,19 @@ public class PaymentEventService {
                  ORDER BY id ASC
                 """,
                 (rs, rowNum) -> {
+                    long eventId = rs.getLong("id");
                     String dataJson = rs.getString("data");
                     Map<String, Object> data = Map.of();
                     if (dataJson != null && !dataJson.isBlank()) {
                         try {
                             data = objectMapper.readValue(dataJson, Map.class);
-                        } catch (Exception ignored) {
+                        } catch (Exception exception) {
+                            log.warn("Failed to parse data JSON for payment event {}", eventId, exception);
                             data = Map.of();
                         }
                     }
+
+
 
                     return new PaymentEventResponse(
                             rs.getLong("id"),

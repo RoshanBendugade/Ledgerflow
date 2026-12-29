@@ -11,6 +11,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
+import com.roshan.ledgerflow.exception.InvalidRequestException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -28,6 +32,8 @@ public class PaymentIntentService {
     private final ApplicationEventPublisher eventPublisher;
     private final ObjectMapper objectMapper;
     private final PaymentEventService paymentEventService;
+    private static final Logger log = LoggerFactory.getLogger(PaymentIntentService.class);
+
 
     public PaymentIntentService(
             PaymentIntentRepository paymentIntentRepository,
@@ -125,13 +131,18 @@ public class PaymentIntentService {
             int limit,
             String cursorToken
     ) {
+        if (createdAfter != null && createdBefore != null && createdAfter.isAfter(createdBefore)) {
+            throw new InvalidRequestException("createdAfter must not be after createdBefore", null);
+        }
+
         KeysetCursor cursor = (cursorToken != null && !cursorToken.isBlank())
                 ? KeysetCursor.decode(cursorToken)
                 : null;
 
         StringBuilder sql = new StringBuilder("""
-                SELECT id, merchant_id, amount_minor, currency, status, capture_method,
-                       payment_method_token, description, metadata::text AS metadata,
+                SELECT id, merchant_id, amount_minor, amount_captured_minor, amount_refunded_minor,
+                       currency, status, capture_method, payment_method_token,
+                       psp_reference, failure_code, description, metadata::text AS metadata,
                        created_at, updated_at
                   FROM payment_intents
                  WHERE merchant_id = ?
@@ -165,24 +176,30 @@ public class PaymentIntentService {
         List<PaymentResponse> rows = jdbcTemplate.query(
                 sql.toString(),
                 (rs, rowNum) -> {
+                    UUID paymentId = rs.getObject("id", UUID.class);
                     String metadataJson = rs.getString("metadata");
                     Map<String, Object> metadata = Map.of();
                     if (metadataJson != null && !metadataJson.isBlank()) {
                         try {
                             metadata = objectMapper.readValue(metadataJson, Map.class);
-                        } catch (Exception ignored) {
+                        } catch (Exception exception) {
+                            log.warn("Failed to parse metadata JSON for payment {}", paymentId, exception);
                             metadata = Map.of();
                         }
                     }
 
                     return new PaymentResponse(
-                            rs.getObject("id", UUID.class),
+                            paymentId,
                             rs.getObject("merchant_id", UUID.class),
                             rs.getLong("amount_minor"),
+                            rs.getLong("amount_captured_minor"),
+                            rs.getLong("amount_refunded_minor"),
                             rs.getString("currency"),
                             PaymentStatus.valueOf(rs.getString("status")),
                             CaptureMethod.valueOf(rs.getString("capture_method")),
                             rs.getString("payment_method_token"),
+                            rs.getString("psp_reference"),
+                            rs.getString("failure_code"),
                             rs.getString("description"),
                             metadata,
                             rs.getObject("created_at", OffsetDateTime.class).toInstant(),
@@ -202,6 +219,7 @@ public class PaymentIntentService {
 
         return new PageResponse<>(page, hasMore, nextCursor);
     }
+
 
     @Transactional(readOnly = true)
     public PaymentIntent getPaymentIntent(UUID id) {

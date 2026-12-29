@@ -12,6 +12,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import java.util.List;
+import com.roshan.ledgerflow.payment.PaymentEventService;
+import java.util.HashMap;
+import java.util.Map;
 
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -23,16 +26,21 @@ public class RefundService {
     private final PaymentIntentRepository paymentIntentRepository;
     private final LedgerService ledgerService;
     private final JdbcTemplate jdbcTemplate;
+    private final PaymentEventService paymentEventService;
+
 
     public RefundService(
             PaymentIntentRepository paymentIntentRepository,
             LedgerService ledgerService,
-            JdbcTemplate jdbcTemplate
+            JdbcTemplate jdbcTemplate,
+            PaymentEventService paymentEventService
     ) {
         this.paymentIntentRepository = paymentIntentRepository;
         this.ledgerService = ledgerService;
         this.jdbcTemplate = jdbcTemplate;
+        this.paymentEventService = paymentEventService;
     }
+
 
     @Transactional
     public RefundResponse createRefund(CreateRefundRequest request) {
@@ -89,6 +97,22 @@ public class RefundService {
 
         payment.addRefundedAmount(refundAmount);
         paymentIntentRepository.saveAndFlush(payment);
+
+        Map<String, Object> eventData = new HashMap<>();
+        eventData.put("refundId", refundId.toString());
+        eventData.put("amountMinor", refundAmount);
+        if (request.reason() != null) {
+            eventData.put("reason", request.reason());
+        }
+
+        paymentEventService.record(
+                payment.getId(),
+                "refund_created",
+                payment.getStatus(),
+                payment.getStatus(),
+                eventData
+        );
+
 
         return inserted;
     }
