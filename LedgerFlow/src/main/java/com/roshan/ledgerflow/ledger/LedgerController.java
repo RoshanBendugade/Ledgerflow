@@ -1,5 +1,6 @@
 package com.roshan.ledgerflow.ledger;
 
+import com.roshan.ledgerflow.auth.MerchantContext;
 import com.roshan.ledgerflow.common.PageResponse;
 import com.roshan.ledgerflow.ledger.dto.BalanceResponse;
 import com.roshan.ledgerflow.ledger.dto.LedgerEntryResponse;
@@ -23,23 +24,23 @@ public class LedgerController {
 
     @GetMapping("/v1/balance")
     public BalanceResponse getBalance(
-            @RequestParam UUID merchantId,
             @RequestParam(defaultValue = "INR")
             @Pattern(regexp = "[A-Z]{3}", message = "Currency must be a three-letter uppercase code")
             String currency
     ) {
+        UUID merchantId = MerchantContext.get().merchantId();
         return ledgerQueryService.getMerchantBalance(merchantId, currency);
     }
 
     @GetMapping("/v1/ledger/entries")
     public PageResponse<LedgerEntryResponse> listEntries(
-            @RequestParam UUID merchantId,
             @RequestParam(defaultValue = "INR")
             @Pattern(regexp = "[A-Z]{3}", message = "Currency must be a three-letter uppercase code")
             String currency,
             @RequestParam(defaultValue = "20") @Min(1) @Max(100) int limit,
             @RequestParam(required = false) String cursor
     ) {
+        UUID merchantId = MerchantContext.get().merchantId();
         return ledgerQueryService.listMerchantEntries(merchantId, currency, limit, cursor);
     }
 }

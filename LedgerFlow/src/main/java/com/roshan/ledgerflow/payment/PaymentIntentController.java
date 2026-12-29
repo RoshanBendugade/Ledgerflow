@@ -1,24 +1,23 @@
 package com.roshan.ledgerflow.payment;
 
+import com.roshan.ledgerflow.auth.MerchantContext;
+import com.roshan.ledgerflow.common.PageResponse;
 import com.roshan.ledgerflow.idempotency.IdempotencyResult;
 import com.roshan.ledgerflow.idempotency.IdempotencyService;
 import com.roshan.ledgerflow.payment.dto.CreatePaymentRequest;
-import com.roshan.ledgerflow.payment.dto.PaymentResponse;
 import com.roshan.ledgerflow.payment.dto.PaymentEventResponse;
-
+import com.roshan.ledgerflow.payment.dto.PaymentResponse;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
-import com.roshan.ledgerflow.common.PageResponse;
-import jakarta.validation.constraints.Max;
-import jakarta.validation.constraints.Min;
+
 import java.time.Instant;
 import java.util.List;
-
-
 import java.util.Map;
 import java.util.UUID;
 
@@ -40,7 +39,6 @@ public class PaymentIntentController {
         this.paymentEventService = paymentEventService;
     }
 
-
     @PostMapping
     public ResponseEntity<PaymentResponse> createPaymentIntent(
             @RequestHeader("Idempotency-Key")
@@ -50,11 +48,11 @@ public class PaymentIntentController {
 
             @Valid @RequestBody CreatePaymentRequest request
     ) {
-        paymentIntentService.validateMerchant(request.merchantId());
+        UUID merchantId = MerchantContext.get().merchantId();
 
         IdempotencyResult<PaymentResponse> result =
                 idempotencyService.execute(
-                        request.merchantId(),
+                        merchantId,
                         idempotencyKey,
                         "POST",
                         "/v1/payment-intents",
@@ -63,7 +61,7 @@ public class PaymentIntentController {
                         PaymentResponse.class,
                         () -> {
                             PaymentIntent paymentIntent =
-                                    paymentIntentService.createPaymentIntent(request);
+                                    paymentIntentService.createPaymentIntent(merchantId, request);
                             return PaymentResponse.from(paymentIntent);
                         }
                 );
@@ -80,11 +78,12 @@ public class PaymentIntentController {
             @Size(max = 255, message = "Idempotency-Key must not exceed 255 characters")
             String idempotencyKey
     ) {
-        PaymentIntent existing = paymentIntentService.getPaymentIntent(id);
+        UUID merchantId = MerchantContext.get().merchantId();
+        paymentIntentService.getPaymentIntent(id, merchantId);
 
         IdempotencyResult<PaymentResponse> result =
                 idempotencyService.execute(
-                        existing.getMerchantId(),
+                        merchantId,
                         idempotencyKey,
                         "POST",
                         "/v1/payment-intents/" + id + "/confirm",
@@ -93,7 +92,7 @@ public class PaymentIntentController {
                         PaymentResponse.class,
                         () -> {
                             PaymentIntent confirmed =
-                                    paymentIntentService.confirmPaymentIntent(id);
+                                    paymentIntentService.confirmPaymentIntent(id, merchantId);
                             return PaymentResponse.from(confirmed);
                         }
                 );
@@ -101,22 +100,15 @@ public class PaymentIntentController {
         return buildResponse(result);
     }
 
-    @GetMapping("/{id}")
-    public PaymentResponse getPaymentIntent(@PathVariable UUID id) {
-        PaymentIntent paymentIntent =
-                paymentIntentService.getPaymentIntent(id);
-        return PaymentResponse.from(paymentIntent);
-    }
-
     @GetMapping
     public PageResponse<PaymentResponse> listPaymentIntents(
-            @RequestParam UUID merchantId,
             @RequestParam(required = false) PaymentStatus status,
             @RequestParam(required = false) Instant createdAfter,
             @RequestParam(required = false) Instant createdBefore,
             @RequestParam(defaultValue = "20") @Min(1) @Max(100) int limit,
             @RequestParam(required = false) String cursor
     ) {
+        UUID merchantId = MerchantContext.get().merchantId();
         return paymentIntentService.listPaymentIntents(
                 merchantId,
                 status,
@@ -126,12 +118,18 @@ public class PaymentIntentController {
                 cursor
         );
     }
-    @GetMapping("/{id}/events")
-    public List<PaymentEventResponse> getPaymentEvents(@PathVariable UUID id) {
-        return paymentEventService.getTimeline(id);
+
+    @GetMapping("/{id}")
+    public PaymentResponse getPaymentIntent(@PathVariable UUID id) {
+        UUID merchantId = MerchantContext.get().merchantId();
+        return PaymentResponse.from(paymentIntentService.getPaymentIntent(id, merchantId));
     }
 
-
+    @GetMapping("/{id}/events")
+    public List<PaymentEventResponse> getPaymentEvents(@PathVariable UUID id) {
+        UUID merchantId = MerchantContext.get().merchantId();
+        return paymentEventService.getTimeline(id, merchantId);
+    }
 
     private <T> ResponseEntity<T> buildResponse(IdempotencyResult<T> result) {
         ResponseEntity.BodyBuilder builder = ResponseEntity.status(result.statusCode());

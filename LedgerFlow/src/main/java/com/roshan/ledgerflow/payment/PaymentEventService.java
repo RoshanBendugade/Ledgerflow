@@ -61,10 +61,12 @@ public class PaymentEventService {
 
     @Transactional(readOnly = true)
     @SuppressWarnings("unchecked")
-    public List<PaymentEventResponse> getTimeline(UUID paymentIntentId) {
-        if (!paymentIntentRepository.existsById(paymentIntentId)) {
+    public List<PaymentEventResponse> getTimeline(UUID paymentIntentId, UUID merchantId) {
+        if (!paymentIntentRepository.existsByIdAndMerchantId(paymentIntentId, merchantId)) {
             throw new ResourceNotFoundException("Payment intent not found");
         }
+        // ...existing query unchanged...
+
 
         return jdbcTemplate.query(
                 """

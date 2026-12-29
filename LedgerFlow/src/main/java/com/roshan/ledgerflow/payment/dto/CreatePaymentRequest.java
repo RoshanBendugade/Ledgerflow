@@ -1,24 +1,17 @@
 package com.roshan.ledgerflow.payment.dto;
 
 import com.roshan.ledgerflow.payment.CaptureMethod;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
-import jakarta.validation.constraints.Min;
 
 import java.util.Map;
-import java.util.UUID;
 
 public record CreatePaymentRequest(
-        @NotNull(message = "Merchant ID is required")
-        UUID merchantId,
-
-
-
         @NotNull(message = "Amount is required")
         @Min(value = 50, message = "Amount must be at least 50 paise")
         Long amountMinor,
-
 
         @NotBlank(message = "Currency is required")
         @Pattern(

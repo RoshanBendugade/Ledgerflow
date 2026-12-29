@@ -64,13 +64,11 @@ public class PaymentIntentService {
     }
 
     @Transactional
-    public PaymentIntent createPaymentIntent(CreatePaymentRequest request) {
-
-        // Amount is stored in the smallest currency unit (paise for INR).
+    public PaymentIntent createPaymentIntent(UUID merchantId, CreatePaymentRequest request) {
         Money amount = Money.ofPaise(request.amountMinor());
 
         PaymentIntent paymentIntent = new PaymentIntent(
-                request.merchantId(),
+                merchantId,
                 amount,
                 request.currency(),
                 request.captureMethod(),
@@ -91,8 +89,8 @@ public class PaymentIntentService {
     }
 
     @Transactional
-    public PaymentIntent confirmPaymentIntent(UUID id) {
-        PaymentIntent paymentIntent = paymentIntentRepository.findById(id)
+    public PaymentIntent confirmPaymentIntent(UUID id, UUID merchantId) {
+        PaymentIntent paymentIntent = paymentIntentRepository.findByIdAndMerchantId(id, merchantId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException("Payment intent not found")
                 );
@@ -100,8 +98,6 @@ public class PaymentIntentService {
         PaymentStatus previousStatus = paymentIntent.getStatus();
         paymentIntent.transitionTo(PaymentStatus.PROCESSING);
 
-        // Flush immediately so optimistic lock conflicts roll back
-        // before IdempotencyService marks the key COMPLETED.
         PaymentIntent saved = paymentIntentRepository.saveAndFlush(paymentIntent);
 
         paymentEventService.record(
@@ -112,7 +108,6 @@ public class PaymentIntentService {
                 Map.of()
         );
 
-        // Delivered to PspDispatcher only after the confirmation/idempotency transaction commits.
         eventPublisher.publishEvent(new PaymentConfirmedEvent(
                 saved.getId(),
                 saved.getPaymentMethodToken()
@@ -222,9 +217,8 @@ public class PaymentIntentService {
 
 
     @Transactional(readOnly = true)
-    public PaymentIntent getPaymentIntent(UUID id) {
-
-        return paymentIntentRepository.findById(id)
+    public PaymentIntent getPaymentIntent(UUID id, UUID merchantId) {
+        return paymentIntentRepository.findByIdAndMerchantId(id, merchantId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException("Payment intent not found")
                 );

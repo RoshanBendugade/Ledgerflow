@@ -12,5 +12,5 @@
 ```powershell
 cd LedgerFlow
 $env:SPRING_PROFILES_ACTIVE="dev"
-$env:DB_PASSWORD="your-password"
+$env:DB_PASSWORD=<your-password>
 .\mvnw.cmd spring-boot:run

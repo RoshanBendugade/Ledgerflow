@@ -43,11 +43,14 @@ public class RefundService {
 
 
     @Transactional
-    public RefundResponse createRefund(CreateRefundRequest request) {
-        PaymentIntent payment = paymentIntentRepository.findByIdForUpdate(request.paymentIntentId())
+    public RefundResponse createRefund(UUID merchantId, CreateRefundRequest request) {
+        PaymentIntent payment = paymentIntentRepository
+                .findByIdAndMerchantIdForUpdate(request.paymentIntentId(), merchantId)
                 .orElseThrow(() ->
                         new ResourceNotFoundException("Payment intent not found")
                 );
+        // ...rest of createRefund unchanged...
+
 
 
         if (payment.getStatus() != PaymentStatus.SUCCEEDED) {
@@ -118,12 +121,13 @@ public class RefundService {
     }
 
     @Transactional(readOnly = true)
-    public RefundResponse getRefund(UUID id) {
+    public RefundResponse getRefund(UUID id, UUID merchantId) {
         List<RefundResponse> results = jdbcTemplate.query(
                 """
                 SELECT id, payment_intent_id, merchant_id, amount_minor, status, reason, created_at, updated_at
                   FROM refunds
                  WHERE id = ?
+                   AND merchant_id = ?
                 """,
                 (rs, rowNum) -> new RefundResponse(
                         rs.getObject("id", UUID.class),
@@ -135,7 +139,8 @@ public class RefundService {
                         toInstant(rs.getTimestamp("created_at")),
                         toInstant(rs.getTimestamp("updated_at"))
                 ),
-                id
+                id,
+                merchantId
         );
 
         if (results.isEmpty()) {
@@ -143,6 +148,7 @@ public class RefundService {
         }
         return results.get(0);
     }
+
 
 
     private Instant toInstant(Timestamp timestamp) {
