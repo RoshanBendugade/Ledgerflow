@@ -1,9 +1,10 @@
 package com.roshan.ledgerflow.psp;
 
 import com.roshan.ledgerflow.ledger.LedgerService;
+import com.roshan.ledgerflow.outbox.OutboxService;
 import com.roshan.ledgerflow.payment.CaptureMethod;
-import com.roshan.ledgerflow.payment.PaymentIntent;
 import com.roshan.ledgerflow.payment.PaymentEventService;
+import com.roshan.ledgerflow.payment.PaymentIntent;
 import com.roshan.ledgerflow.payment.PaymentIntentRepository;
 import com.roshan.ledgerflow.payment.PaymentStatus;
 import com.roshan.ledgerflow.payment.ResourceNotFoundException;
@@ -15,36 +16,39 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Instant;
+import java.util.HashMap;
 import java.util.Map;
 
 @Service
 public class PspCallbackService {
 
+    private static final Logger log = LoggerFactory.getLogger(PspCallbackService.class);
+
     private final PaymentIntentRepository paymentIntentRepository;
     private final LedgerService ledgerService;
     private final PaymentEventService paymentEventService;
+    private final OutboxService outboxService;
     private final TransactionTemplate transactionTemplate;
-    private static final Logger log = LoggerFactory.getLogger(PspCallbackService.class);
-
 
     public PspCallbackService(
             PaymentIntentRepository paymentIntentRepository,
             LedgerService ledgerService,
             PaymentEventService paymentEventService,
+            OutboxService outboxService,
             PlatformTransactionManager transactionManager
     ) {
         this.paymentIntentRepository = paymentIntentRepository;
         this.ledgerService = ledgerService;
         this.paymentEventService = paymentEventService;
+        this.outboxService = outboxService;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
-
 
     public PaymentIntent handleCallback(PspCallbackRequest request) {
         try {
             return transactionTemplate.execute(status -> applyCallback(request));
         } catch (OptimisticLockingFailureException | DuplicateKeyException exception) {
-            // Lost a concurrent race: re-read outside the rolled-back transaction.
             PaymentIntent current = paymentIntentRepository.findById(request.paymentIntentId())
                     .orElseThrow(() ->
                             new ResourceNotFoundException("Payment intent not found")
@@ -69,7 +73,6 @@ public class PspCallbackService {
                         new ResourceNotFoundException("Payment intent not found")
                 );
 
-        // Sequential duplicate guard: already past PROCESSING, so do nothing.
         if (payment.getStatus() != PaymentStatus.PROCESSING) {
             return payment;
         }
@@ -77,7 +80,7 @@ public class PspCallbackService {
         PaymentStatus previousStatus = payment.getStatus();
         payment.assignPspReference(request.pspReference());
 
-        Map<String, Object> eventData = new java.util.HashMap<>();
+        Map<String, Object> eventData = new HashMap<>();
         eventData.put("pspReference", request.pspReference());
 
         switch (request.outcome()) {
@@ -92,6 +95,22 @@ public class PspCallbackService {
                             previousStatus,
                             payment.getStatus(),
                             eventData
+                    );
+
+                    Map<String, Object> outboxPayload = new HashMap<>();
+                    outboxPayload.put("paymentIntentId", payment.getId().toString());
+                    outboxPayload.put("merchantId", payment.getMerchantId().toString());
+                    outboxPayload.put("amountMinor", payment.getAmountMinor());
+                    outboxPayload.put("currency", payment.getCurrency());
+                    outboxPayload.put("occurredAt", Instant.now().toString());
+                    outboxPayload.put("pspReference", request.pspReference());
+
+                    outboxService.enqueue(
+                            payment.getMerchantId(),
+                            "payment_intent",
+                            payment.getId(),
+                            "payment_intent.succeeded",
+                            outboxPayload
                     );
                     return payment;
                 } else {
@@ -120,11 +139,29 @@ public class PspCallbackService {
                         payment.getStatus(),
                         eventData
                 );
+
+                Map<String, Object> outboxPayload = new HashMap<>();
+                outboxPayload.put("paymentIntentId", payment.getId().toString());
+                outboxPayload.put("merchantId", payment.getMerchantId().toString());
+                outboxPayload.put("amountMinor", payment.getAmountMinor());
+                outboxPayload.put("currency", payment.getCurrency());
+                outboxPayload.put("occurredAt", Instant.now().toString());
+                outboxPayload.put("pspReference", request.pspReference());
+                if (request.failureCode() != null) {
+                    outboxPayload.put("failureCode", request.failureCode());
+                }
+
+                outboxService.enqueue(
+                        payment.getMerchantId(),
+                        "payment_intent",
+                        payment.getId(),
+                        "payment_intent.failed",
+                        outboxPayload
+                );
                 return payment;
             }
         }
 
         return paymentIntentRepository.saveAndFlush(payment);
     }
-
 }

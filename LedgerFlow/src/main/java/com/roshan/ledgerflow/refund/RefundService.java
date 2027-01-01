@@ -8,6 +8,7 @@ import com.roshan.ledgerflow.payment.PaymentStatus;
 import com.roshan.ledgerflow.payment.ResourceNotFoundException;
 import com.roshan.ledgerflow.refund.dto.CreateRefundRequest;
 import com.roshan.ledgerflow.refund.dto.RefundResponse;
+import com.roshan.ledgerflow.outbox.OutboxService;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,18 +27,20 @@ public class RefundService {
     private final PaymentIntentRepository paymentIntentRepository;
     private final LedgerService ledgerService;
     private final JdbcTemplate jdbcTemplate;
+    private final OutboxService outboxService;
     private final PaymentEventService paymentEventService;
 
 
     public RefundService(
             PaymentIntentRepository paymentIntentRepository,
             LedgerService ledgerService,
-            JdbcTemplate jdbcTemplate,
+            JdbcTemplate jdbcTemplate, OutboxService outboxService,
             PaymentEventService paymentEventService
     ) {
         this.paymentIntentRepository = paymentIntentRepository;
         this.ledgerService = ledgerService;
         this.jdbcTemplate = jdbcTemplate;
+        this.outboxService = outboxService;
         this.paymentEventService = paymentEventService;
     }
 
@@ -49,8 +52,6 @@ public class RefundService {
                 .orElseThrow(() ->
                         new ResourceNotFoundException("Payment intent not found")
                 );
-        // ...rest of createRefund unchanged...
-
 
 
         if (payment.getStatus() != PaymentStatus.SUCCEEDED) {
@@ -115,6 +116,25 @@ public class RefundService {
                 payment.getStatus(),
                 eventData
         );
+        Map<String, Object> outboxPayload = new HashMap<>();
+        outboxPayload.put("paymentIntentId", payment.getId().toString());
+        outboxPayload.put("refundId", refundId.toString());
+        outboxPayload.put("merchantId", payment.getMerchantId().toString());
+        outboxPayload.put("amountMinor", refundAmount);
+        outboxPayload.put("currency", payment.getCurrency());
+        outboxPayload.put("occurredAt", Instant.now().toString());
+        if (request.reason() != null) {
+            outboxPayload.put("reason", request.reason());
+        }
+
+        outboxService.enqueue(
+                payment.getMerchantId(),
+                "refund",
+                refundId,
+                "refund.succeeded",
+                outboxPayload
+        );
+
 
 
         return inserted;

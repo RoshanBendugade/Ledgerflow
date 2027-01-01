@@ -65,7 +65,6 @@ public class PaymentEventService {
         if (!paymentIntentRepository.existsByIdAndMerchantId(paymentIntentId, merchantId)) {
             throw new ResourceNotFoundException("Payment intent not found");
         }
-        // ...existing query unchanged...
 
 
         return jdbcTemplate.query(
